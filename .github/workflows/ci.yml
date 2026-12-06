@@ -1,0 +1,162 @@
+# 每個 PR（包括 Dependabot 開的 submodule 更新）與 main 都跑。
+# 沒有資料成品（成品不公開），所以不跑端到端；那一段在部署主機上由 ./deploy.sh smoke 負責。
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  public-scan:
+    # 不能公開的東西：公開 IP、信箱、金鑰、主機金鑰指紋，以及 HOST_DENYLIST（repo secret，
+    # Dependabot 的 PR 讀的是同名的 Dependabot secret）裡列的字串。
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: check-public (files and history)
+        env:
+          HOST_DENYLIST: ${{ secrets.HOST_DENYLIST }}
+        run: |
+          # PRs from forks cannot read the secret; main must always run the full check
+          if [ -z "$HOST_DENYLIST" ] && [ "${{ github.event_name }}" = push ]; then
+            echo "HOST_DENYLIST secret is missing"; exit 1
+          fi
+          bash scripts/check-public.sh
+          bash scripts/check-public.sh --history
+      - name: gitleaks
+        run: |
+          # git mode: this repo's history only (the submodules are scanned in their own repos)
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/repo" zricethezav/gitleaks:v8.24.2@sha256:b5918eb91b8d2473cec722f066abb4352e4ffdc4ec9f4283ec143aba9ec9ebc4 \
+            git /repo --no-banner --redact --exit-code 1
+
+  scripts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: shellcheck
+        run: |
+          docker run --rm -v "$PWD:/mnt" -w /mnt koalaman/shellcheck:v0.10.0@sha256:2097951f02e735b613f4a34de20c40f937a6c8f18ecb170612c88c34517221fb -x -S warning \
+            deploy.sh scripts/*.sh tests/*.sh
+      - name: shell unit tests
+        run: |
+          bash tests/test_lib.sh
+          bash tests/test_guards.sh
+
+  compose-config:
+    # 每種機器組合都要能產生合法的 compose 設定。
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          submodules: true
+      - name: fake .env and tunnel files
+        run: |
+          cp .env.example .env
+          sed -i 's|^OPENAI_BASE_URL=.*|OPENAI_BASE_URL=http://nccu-llm.internal:11435/v1|; s|^OPENAI_MODEL=.*|OPENAI_MODEL=test|; s|^DATA_SOURCE=.*|DATA_SOURCE=./state/releases-src|' .env
+          touch llm-tunnel/svc_ed25519 llm-tunnel/known_hosts
+      - name: render every combination
+        run: |
+          # every combination must render, name every container after the project, and give
+          # nccu-postgres the same compose hash: a different hash would recreate the database
+          pg_hash=""
+          set_env() { sed -i "s|^$1=.*|$1=$2|" .env; }
+          for gpu in on off; do
+            for mode in v4:on v4:off legacy:off; do
+              for tunnel in "" "user@llm-host.example"; do
+                backend="${mode%:*}"; planner="${mode#*:}"
+                set_env NCCU_GPU "$gpu"; set_env SEARCH_BACKEND "$backend"; set_env PLANNER "$planner"
+                set_env LLM_TUNNEL_TARGET "$tunnel"
+                ./deploy.sh init >/dev/null
+                docker compose config -q
+                services="$(docker compose config --services | sort | tr '\n' ' ')"
+                echo "gpu=$gpu backend=$backend planner=$planner tunnel=${tunnel:+on}: $services"
+                h="$(docker compose config --hash nccu-postgres | awk '{print $2}')"
+                [ -z "$pg_hash" ] && pg_hash="$h"
+                [ "$h" = "$pg_hash" ] || { echo "nccu-postgres hash changed in this combination"; exit 1; }
+                if docker compose config --format json | jq -r '.services[].container_name // empty' | grep -v '^nccu-'; then
+                  echo "a container name does not start with the project name"; exit 1
+                fi
+              done
+            done
+          done
+
+  contract:
+    # data.lock 記的成品 contract 要和後端 submodule 的 contract.yaml 一致，
+    # 否則後端升級後會拒絕啟動（schema 或向量模型對不上）。
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          submodules: true
+      - run: |
+          want="$(sed -n 's/^CONTRACT_SHA256=//p' data.lock)"
+          got="$(sha256sum CourseLangChain/contract.yaml | cut -d' ' -f1)"
+          echo "data.lock $want"; echo "backend   $got"
+          test "$want" = "$got"
+
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          submodules: true
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: CourseLangChain/uv.lock
+      - name: unit tests (tests that need a database skip themselves)
+        working-directory: CourseLangChain
+        run: |
+          uv sync --frozen
+          failed=""
+          for f in tests/test_*.py; do
+            name="$(basename "$f" .py)"
+            echo "::group::$name"
+            uv run python -m "tests.$name" || failed="$failed $name"
+            echo "::endgroup::"
+          done
+          if [ -n "$failed" ]; then echo "failed:$failed"; exit 1; fi
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: CourseLangChain-frontend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          submodules: true
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        with:
+          node-version: 20.20.2
+      - run: corepack enable && corepack install
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm test
+
+  images:
+    # 只建不推：確認 Dockerfile 在這組 submodule 上建得起來。app 建 CPU 版（GPU 版只差 torch 來源）。
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          submodules: true
+      - name: free disk space for the app image
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+      - name: web
+        run: docker build --target prod -t nccu-web:ci CourseLangChain-frontend
+      - name: app (cpu)
+        run: |
+          docker build --target prod -t nccu-app:ci \
+            --build-arg PROJECT_PATH=/course-langchain --build-arg APP_UID=10001 \
+            CourseLangChain
+      - name: tunnel
+        run: |
+          docker build -t nccu-svc-tunnel:ci \
+            --build-arg TUNNEL_UID=1000 --build-arg LLM_TUNNEL_TARGET=user@llm-host.example llm-tunnel

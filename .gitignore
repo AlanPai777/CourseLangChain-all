@@ -1,0 +1,22 @@
+# 機密與主機專屬，永遠不進 git
+.env
+# env_set/write_managed 的暫存檔（.env.XXXXXX）與任何 .env 副本；範本例外
+.env.*
+!.env.example
+*.local.md
+*.local.yml
+llm-tunnel/svc_ed25519
+llm-tunnel/svc_ed25519.pub
+llm-tunnel/known_hosts
+
+# deploy.sh 的狀態：線上 contract、資料暫存、部署紀錄、模型（預設位置）
+state/
+
+# 紀錄與備份
+*.log
+*.bak
+*.bak-*
+
+# macOS 複製檔案時產生的 AppleDouble 檔
+._*
+.DS_Store

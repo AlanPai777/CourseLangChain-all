@@ -1,6 +1,8 @@
 [submodule "CourseLangChain"]
 	path = CourseLangChain
 	url = https://github.com/NCCU-AI-SYSTEM/CourseLangChain
+	branch = main
 [submodule "CourseLangChain-frontend"]
 	path = CourseLangChain-frontend
 	url = https://github.com/NCCU-AI-SYSTEM/CourseLangChain-frontend
+	branch = main

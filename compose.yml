@@ -1,0 +1,227 @@
+# NCCU 選課助理。用 ./deploy.sh 操作；直接下 docker compose 也可以，設定都在 .env。
+#
+# - 專案名 nccu，容器名與映像名都以「專案名-」開頭，由同一個 COMPOSE_PROJECT_NAME 決定，不會不一致；
+#   同一台主機的另一組（測試）用自己的映像名，prune 不會刪到別組的映像。
+#   同一台主機要再起一組（例如測試）時，那組的 .env 改 COMPOSE_PROJECT_NAME 與埠即可。
+#   主機埠一律綁 127.0.0.1。
+# - deploy.sh 每次 up 前會擋兩件事：同名專案的容器來自別的 checkout；nccu-postgres 會被重建。
+# - .env 末尾有一段由 deploy.sh 管理的區塊（COMPOSE_FILE、COMPOSE_PROFILES、映像標籤），
+#   手動下 docker compose 時會用到同一組值。
+# - GPU 機器另外疊上 compose.gpu.yml（由 NCCU_GPU 決定，見 .env.example）。
+# - profile：planner（v4 的規劃器）、llm-tunnel（ssh 轉送到遠端 LLM）、cloudflare、ops（一次性的資料載入）。
+# - 主機相關的值（uid、路徑、LLM 主機）都從 .env 帶入，這個檔不寫死。
+name: nccu
+
+# 容器 log 輪替（新主機的 docker daemon 不一定有設）。nccu-postgres 刻意不加：logging 也算在
+# compose 的 config hash 裡，加了會讓既有的資料庫容器被判定要重建。
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "3"
+
+services:
+  nccu-postgres:
+    # 釘 digest：成品的 bm25 索引只能還原到同版 pg_search。
+    image: paradedb/paradedb@sha256:4abbafffb4e59e679821c5882faf91c494022bb3242fc73b789e753f43df1361
+    container_name: ${COMPOSE_PROJECT_NAME:-nccu}-postgres
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${PG_PORT:-15440}:5432"
+    environment:
+      POSTGRES_DB: academic
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD 未設定，先跑 ./deploy.sh init}
+    shm_size: 1gb
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d academic"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 30s
+    volumes:
+      - pgdata:/var/lib/postgresql/18/docker
+
+  nccu-app:
+    build:
+      context: ./CourseLangChain
+      target: prod
+      args:
+        PROJECT_PATH: /course-langchain
+        # 映像裡的檔案屬這個 uid。用主機上沒有對應帳號的 uid，免得映像層算進某位使用者的配額。
+        APP_UID: "10001"
+        TORCH_CUDA: ""
+    image: ${COMPOSE_PROJECT_NAME:-nccu}-app:${APP_TAG:?APP_TAG 未設定，先跑 ./deploy.sh init}
+    container_name: ${COMPOSE_PROJECT_NAME:-nccu}-app
+    restart: unless-stopped
+    logging: *logging
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 300s     # 啟動時載入 e5、重排與 CPU 備援
+    depends_on:
+      nccu-postgres:
+        condition: service_healthy
+      nccu-ollama:
+        condition: service_started
+        required: false        # SEARCH_BACKEND=legacy 時沒有 planner profile
+    ports:
+      - "127.0.0.1:${APP_PORT:-18010}:8000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # 讓 OPENAI_BASE_URL 能指到主機上的服務
+    environment:
+      DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@nccu-postgres:5432/academic
+      USE_SQLITE: "false"
+      CONTRACT_PATH: /state/contract/contract.yaml
+      # Brain Agent：任何 OpenAI 相容端點
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:?OPENAI_BASE_URL 未設定}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:?OPENAI_MODEL 未設定}
+      LANGFUSE_PUBLIC_KEY: ""
+      LANGFUSE_SECRET_KEY: ""
+      EMBED_DEVICE: cpu
+      RRF_K: ${RRF_K:-60}
+      RRF_CANDIDATES: ${RRF_CANDIDATES:-50}
+      SEARCH_BACKEND: ${SEARCH_BACKEND:-v4}
+      V4_PLANNER_BASE_URL: ${V4_PLANNER_BASE_URL:-http://nccu-ollama:11434/v1}
+      V4_PLANNER_MODEL: ${V4_PLANNER_MODEL:-gemma4:e4b}
+      V4_PLANNER_API_KEY: ${V4_PLANNER_API_KEY:-ollama-no-auth}
+      V4_DEVICE: ${V4_DEVICE:-auto}
+      V4_RERANK: ${V4_RERANK:-auto}
+      # 韌性（後端 PR #13）：規劃器逾時秒數；GPU 出錯改用 CPU 上的 v5（preload 啟動時就載入 CPU 版 e5，多約 2 GiB RAM）；
+      # 同一層連續 N 次執行環境錯誤後冷卻幾秒。
+      V4_PLANNER_TIMEOUT: ${V4_PLANNER_TIMEOUT:-20}
+      V4_CPU_FALLBACK: ${V4_CPU_FALLBACK:-preload}
+      V4_FALLBACK_AFTER: ${V4_FALLBACK_AFTER:-3}
+      V4_FALLBACK_COOLDOWN: ${V4_FALLBACK_COOLDOWN:-300}
+      AGENT_TIMEOUT_SEC: ${AGENT_TIMEOUT_SEC:-600}
+      AGENT_MAX_STEPS: ${AGENT_MAX_STEPS:-8}
+      CAMPUS_WEB_MCP_URL: ${CAMPUS_WEB_MCP_URL:-}
+      MOODLE_MCP_URL: ${MOODLE_MCP_URL:-}
+      # 模型版本見 models.lock；./deploy.sh models 會先下載好，執行時離線
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+    volumes:
+      # 線上的 contract.yaml 放 state/contract/（不進 git），ops.deploy 換成品時原子替換。
+      # 掛整個目錄而不是單檔，替換後重啟就讀得到，不必 force-recreate。
+      - ./state/contract:/state/contract:ro
+      - ${HF_CACHE_DIR:?HF_CACHE_DIR 未設定}:/home/user/.cache/huggingface:ro
+    # 映像預設的 CMD 是 main.py（命令列對話），服務要跑 app.py
+    command: ["python", "app.py"]
+
+  # 一次性容器：用 app 映像跑 ops.deploy（載入或換資料成品）。由 ./deploy.sh data 呼叫。
+  nccu-ops:
+    image: ${COMPOSE_PROJECT_NAME:-nccu}-app:${APP_TAG:?APP_TAG 未設定，先跑 ./deploy.sh init}
+    profiles: [ops]
+    user: "${HOST_UID:?HOST_UID 未設定}:${HOST_GID:?HOST_GID 未設定}"
+    depends_on:
+      nccu-postgres:
+        condition: service_healthy
+    environment:
+      HOME: /tmp
+      DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@nccu-postgres:5432/academic
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      CONTRACT_PATH: /state/contract/contract.yaml
+      DEPLOY_STAGE: /state/releases
+      DEPLOY_PSQL: psql -h nccu-postgres -U postgres
+      # 重啟與健康檢查由 deploy.sh 做（容器裡沒有 docker）
+      DEPLOY_RESTART_CMD: ""
+      DEPLOY_HEALTH_URL: ""
+    volumes:
+      - ./state:/state
+    entrypoint: ["python", "-m", "ops.deploy"]
+
+  nccu-web:
+    build:
+      context: ./CourseLangChain-frontend
+      target: prod
+    image: ${COMPOSE_PROJECT_NAME:-nccu}-web:${WEB_TAG:?WEB_TAG 未設定，先跑 ./deploy.sh init}
+    container_name: ${COMPOSE_PROJECT_NAME:-nccu}-web
+    restart: unless-stopped
+    logging: *logging
+    depends_on:
+      - nccu-app
+    ports:
+      - "127.0.0.1:${WEB_PORT:-18090}:80"
+    volumes:
+      - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+
+  nccu-ollama:
+    # v4 檢索的規劃器（gemma4:e4b）。只接 compose 網路、不開主機埠；app 用 http://nccu-ollama:11434/v1。
+    # KEEP_ALIVE 5m：閒置就把 VRAM 還出去；和別的程式共用 GPU 時被擠，ollama 會把部分層放 CPU（變慢，不 OOM）。
+    image: ollama/ollama:0.32.15@sha256:57d60e686821ea81a7748a3ec8141308c8b8f95b27105713954abf7a6529e700
+    container_name: ${COMPOSE_PROJECT_NAME:-nccu}-ollama
+    profiles: [planner]
+    restart: unless-stopped
+    logging: *logging
+    user: "${HOST_UID:?HOST_UID 未設定}:${HOST_GID:?HOST_GID 未設定}"
+    environment:
+      HOME: /ollama
+      OLLAMA_HOST: 0.0.0.0:11434
+      OLLAMA_MODELS: /ollama/models
+      OLLAMA_KEEP_ALIVE: 5m
+      OLLAMA_CONTEXT_LENGTH: "4096"
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_MAX_LOADED_MODELS: "1"
+    volumes:
+      - ${OLLAMA_DIR:?OLLAMA_DIR 未設定}:/ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+  nccu-llm-tunnel:
+    # Brain Agent 的模型在另一台主機的 ollama（只聽它的 127.0.0.1:11436）時，用 ssh -L 轉到這個容器的 :11435。
+    # - app 用網路別名連：OPENAI_BASE_URL=http://nccu-llm.internal:11435/v1。ollama 只聽 loopback 時會檢查
+    #   Host，只放行 localhost、IP 與 .internal/.local 結尾的名稱。
+    # - 金鑰與 known_hosts 不進 git，怎麼產生、遠端怎麼限制見 llm-tunnel/README.md。
+    build:
+      context: ./llm-tunnel
+      args:
+        TUNNEL_UID: ${HOST_UID:-}
+    image: ${COMPOSE_PROJECT_NAME:-nccu}-svc-tunnel:${TUNNEL_TAG:-local}
+    container_name: ${COMPOSE_PROJECT_NAME:-nccu}-llm-tunnel
+    profiles: [llm-tunnel]
+    restart: unless-stopped
+    logging: *logging
+    environment:
+      # ssh 目標 user@host，只在 .env；執行時才讀，改了重建容器就生效，不必重 build
+      LLM_TUNNEL_TARGET: ${LLM_TUNNEL_TARGET:-}
+    networks:
+      default:
+        aliases: [nccu-llm.internal]
+    ports:
+      - "127.0.0.1:${LLM_TUNNEL_PORT:-11435}:11435"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ./llm-tunnel/svc_ed25519:/keys/svc_ed25519:ro
+      - ./llm-tunnel/known_hosts:/keys/known_hosts:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "-T", "5", "http://127.0.0.1:11435/api/version"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+  nccu-tunnel:
+    # Cloudflare Tunnel（token 模式）：ingress 在 Cloudflare 後台設 http://nccu-web:80
+    image: cloudflare/cloudflared:2026.11.2@sha256:55c7e3e8d89d5e8d20b75a82f3602cbf98e06db406e73e282073cfdc5a9a3af6
+    container_name: ${COMPOSE_PROJECT_NAME:-nccu}-tunnel
+    profiles: [cloudflare]
+    restart: unless-stopped
+    logging: *logging
+    command: ["tunnel", "--no-autoupdate", "run"]
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:-}
+    depends_on:
+      - nccu-web
+
+volumes:
+  pgdata:

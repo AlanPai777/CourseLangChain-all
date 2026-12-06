@@ -1,0 +1,11 @@
+# GPU 機器疊在 compose.yml 上（NCCU_GPU=on，或 auto 且偵測到 GPU 時，deploy.sh 寫進 COMPOSE_FILE）。
+# 需要 NVIDIA Container Toolkit。profile 不能切換 gpus，所以用 override 檔。
+services:
+  nccu-app:
+    gpus: all
+    build:
+      args:
+        # uv sync 之後從 PyTorch 的 cu130 index 換成同版號的 CUDA torch（RTX 50 系列是 sm_120，要 CUDA 12.8 以上）
+        TORCH_CUDA: cu130
+  nccu-ollama:
+    gpus: all

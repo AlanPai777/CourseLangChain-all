@@ -1,0 +1,9 @@
+# 線上要用的資料成品（CourseDataPrep 的 prep.release 產出）。成品不進 git，也不公開散布；
+# 從哪裡拿見 README 的「資料成品」。./deploy.sh data 會核對 manifest.json 的 sha256。
+# 換版：改這四行，開 PR；CI 會檢查 CONTRACT_SHA256 和後端 submodule 的 contract.yaml 一致。
+RELEASE=115-1_20261130-1131
+MANIFEST_SHA256=ea535aa34348fb020658959355b617ba80b074cd3e7f6d3e3ca8056a3eeb38be
+CONTRACT_SHA256=59bb7e8e78b2c9bc2c66d7240130ea54cd856f1131c3ddbf6a03dd7142810317
+# smoke 用：/api/terms 的 current、/api/courses/<id> 要回 200
+TERM=1151
+SMOKE_COURSE_ID=1151000211011

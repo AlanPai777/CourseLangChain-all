@@ -8,7 +8,8 @@
 # - .env 末尾有一段由 deploy.sh 管理的區塊（COMPOSE_FILE、COMPOSE_PROFILES、映像標籤），
 #   手動下 docker compose 時會用到同一組值。
 # - GPU 機器另外疊上 compose.gpu.yml（由 NCCU_GPU 決定，見 .env.example）。
-# - profile：planner（v4 的規劃器）、llm-tunnel（ssh 轉送到遠端 LLM）、cloudflare、ops（一次性的資料載入）。
+# - profile：planner（v4 的規劃器）、llm-tunnel（ssh 轉送到遠端 LLM）、cloudflare、ops（一次性的資料載入）、
+#   monitoring（GlitchTip 錯誤回報，MONITORING=on）。
 # - 主機相關的值（uid、路徑、LLM 主機）都從 .env 帶入，這個檔不寫死。
 name: nccu
 
@@ -53,6 +54,13 @@ services:
         TORCH_CUDA: ""
     image: ${COMPOSE_PROJECT_NAME:-nccu}-app:${APP_TAG:?APP_TAG 未設定，先跑 ./deploy.sh init}
     container_name: ${COMPOSE_PROJECT_NAME:-nccu}-app
+    # 以部署帳號的 uid 執行（和 nccu-ops 相同），寫出的 log 檔就屬部署帳號，state/logs/app 設 700 即可。
+    # 映像裡的檔案仍屬 APP_UID 10001：映像層會算進同 uid 帳號的根分割區配額，所以不用部署帳號的 uid 重 build。
+    # 能寫的掛載只有 state/logs/app，其他都唯讀；docker socket 與 tunnel 私鑰不掛進來。
+    user: "${HOST_UID:?HOST_UID 未設定}:${HOST_GID:?HOST_GID 未設定}"
+    # /tmp（HOME、torch 快取）用 tmpfs：容器可寫層在根分割區，寫進去會算進部署帳號的配額
+    tmpfs:
+      - /tmp:size=1g,mode=1777
     restart: unless-stopped
     logging: *logging
     security_opt: ["no-new-privileges:true"]
@@ -101,14 +109,33 @@ services:
       AGENT_MAX_STEPS: ${AGENT_MAX_STEPS:-8}
       CAMPUS_WEB_MCP_URL: ${CAMPUS_WEB_MCP_URL:-}
       MOODLE_MCP_URL: ${MOODLE_MCP_URL:-}
+      # Moodle MCP 工具的白名單（逗號分隔）；空白就用後端 tools/mcp_tools.py 的預設名單（只有唯讀工具）
+      MOODLE_TOOL_ALLOWLIST: ${MOODLE_TOOL_ALLOWLIST:-}
+      # 映像的 /home/user 是 700、屬 10001，這個 uid 進不去：HOME 改 /tmp，HF 快取掛在 /hf（和 models.sh 相同）
+      HOME: /tmp
+      HF_HOME: /hf
+      # 映像的 /etc/passwd 沒有 HOST_UID：torch 決定快取目錄時呼叫 getpass.getuser()，沒有 USER 就丟 OSError，app 起不來
+      USER: nccu-app
+      TORCHINDUCTOR_CACHE_DIR: /tmp/torchinductor
       # 模型版本見 models.lock；./deploy.sh models 會先下載好，執行時離線
       HF_HUB_OFFLINE: "1"
       TRANSFORMERS_OFFLINE: "1"
+      # log：每行一個 JSON，送到 stdout，也寫進 /logs/app.jsonl（每天輪替，保留 LOG_RETENTION_DAYS 天）。
+      # 檔案留在 state/logs/app：容器重建時 docker logs 會清空，出事當下的紀錄靠這份。
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_DIR: /logs
+      LOG_RETENTION_DAYS: ${LOG_RETENTION_DAYS:-14}
+      # 錯誤回報（GlitchTip）。SENTRY_DSN 留空就不載入 SDK、不送任何東西。
+      SENTRY_DSN: ${SENTRY_DSN:-}
+      SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-production}
+      SENTRY_RELEASE: ${SENTRY_RELEASE:-${APP_TAG:-}}
     volumes:
       # 線上的 contract.yaml 放 state/contract/（不進 git），ops.deploy 換成品時原子替換。
       # 掛整個目錄而不是單檔，替換後重啟就讀得到，不必 force-recreate。
       - ./state/contract:/state/contract:ro
-      - ${HF_CACHE_DIR:?HF_CACHE_DIR 未設定}:/home/user/.cache/huggingface:ro
+      # 唯一可寫的掛載：app 的 log（屬部署帳號，700）
+      - ./state/logs/app:/logs
+      - ${HF_CACHE_DIR:?HF_CACHE_DIR 未設定}:/hf:ro
     # 映像預設的 CMD 是 main.py（命令列對話），服務要跑 app.py
     command: ["python", "app.py"]
 
@@ -223,5 +250,61 @@ services:
     depends_on:
       - nccu-web
 
+  # 錯誤回報（profile monitoring）：GlitchTip 7 與它自己的 postgres，用 postgres 當工作佇列（不起 Valkey）。
+  # 介面只綁 127.0.0.1，用 ssh -L 開，不經 nginx 與 Cloudflare。nccu-app 經內部網路送事件：
+  # SENTRY_DSN=http://<key>@nccu-glitchtip:8000/<專案編號>。第一次設定見 OPERATIONS.md。
+  nccu-glitchtip-db:
+    # GlitchTip 7 需要 PostgreSQL 15 以上；和 nccu-postgres（ParadeDB）是不同的資料庫容器
+    image: postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+    container_name: ${COMPOSE_PROJECT_NAME:-nccu}-glitchtip-db
+    profiles: [monitoring]
+    restart: unless-stopped
+    logging: *logging
+    security_opt: ["no-new-privileges:true"]
+    command: ["postgres", "-c", "max_locks_per_transaction=512"]
+    environment:
+      POSTGRES_DB: glitchtip
+      POSTGRES_USER: glitchtip
+      # MONITORING=on 時由 init 產生；留 :- 是因為沒開 monitoring 時 compose 一樣要能展開這個檔
+      POSTGRES_PASSWORD: ${GLITCHTIP_DB_PASSWORD:-}
+    volumes:
+      - glitchtip-pg:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U glitchtip -d glitchtip"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  nccu-glitchtip:
+    image: glitchtip/glitchtip:7.0.0@sha256:c245745b4179667da3aebd73fb8d4f1fd918f7d68ba07d1fd73ea688933b6e01
+    container_name: ${COMPOSE_PROJECT_NAME:-nccu}-glitchtip
+    profiles: [monitoring]
+    restart: unless-stopped
+    logging: *logging
+    security_opt: ["no-new-privileges:true"]
+    depends_on:
+      nccu-glitchtip-db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${GLITCHTIP_PORT:-18020}:8000"
+    environment:
+      DATABASE_URL: postgres://glitchtip:${GLITCHTIP_DB_PASSWORD:-}@nccu-glitchtip-db:5432/glitchtip
+      SECRET_KEY: ${GLITCHTIP_SECRET_KEY:-}
+      VALKEY_URL: ""                       # 空字串：佇列、快取、session 都用 postgres
+      GLITCHTIP_DOMAIN: http://localhost:${GLITCHTIP_PORT:-18020}   # 經 ssh -L 開的網址
+      # 沒填寄信網址時只把信印在容器 log（consolemail），不寄出
+      EMAIL_URL: ${GLITCHTIP_EMAIL_URL:-consolemail://}
+      # 空字串會蓋掉 GlitchTip 的預設，信的 From 變成空白；Gmail 寄信時要填 Gmail 帳號
+      DEFAULT_FROM_EMAIL: ${GLITCHTIP_FROM_EMAIL:-glitchtip@localhost}
+      ENABLE_USER_REGISTRATION: "False"    # 第一個帳號之後不能自己註冊
+      ENABLE_ORGANIZATION_CREATION: "False"
+      GLITCHTIP_RETENTION_DAYS: "30"
+      GLITCHTIP_ENABLE_UPTIME: "False"
+      GLITCHTIP_ENABLE_LOGS: "False"
+    volumes:
+      - glitchtip-uploads:/code/uploads
+
 volumes:
   pgdata:
+  glitchtip-pg:
+  glitchtip-uploads:

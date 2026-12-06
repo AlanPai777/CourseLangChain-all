@@ -2,6 +2,9 @@
 # ./deploy.sh smoke [--full]: check the running service.
 #   default: no LLM call. Health and backend, terms, one course card, the Brain Agent
 #            endpoint answers /models, and (v4) nccu-ollama answers.
+#            The app can write its log file; with MONITORING=on, GlitchTip answers and the
+#            app reaches the host in SENTRY_DSN (no event is sent). The GlitchTip checks only
+#            warn: monitoring being down must not fail (or roll back) a deploy of the app.
 #   --full:  also ask one question end to end (Brain Agent + planner; takes minutes).
 # Returns non-zero on the first failed check.
 
@@ -33,6 +36,13 @@ check() {   # check NAME COMMAND...
   if "$@"; then log "smoke ok   $name"; else warn "smoke FAIL $name"; return 1; fi
 }
 
+# check_soft NAME COMMAND...: report, never fail the smoke (for monitoring, not the app)
+check_soft() {
+  local name="$1"; shift
+  if "$@"; then log "smoke ok   $name"; else warn "smoke WARN $name (monitoring only; the app deploy goes on)"; fi
+  return 0
+}
+
 _health_backend() {
   curl -fsS --max-time 10 "$(web_url)/api/health" | grep -q "\"search_backend\": *\"$(search_backend)\""
 }
@@ -56,6 +66,28 @@ _planner() {
   in_app '
 import urllib.request
 with urllib.request.urlopen("http://nccu-ollama:11434/api/version", timeout=10) as r:
+    assert r.status == 200
+' >/dev/null 2>&1
+}
+_app_log_file() {
+  in_app '
+import os
+assert os.access("/logs", os.W_OK) and os.path.isfile("/logs/app.jsonl")
+' >/dev/null 2>&1
+}
+_glitchtip() {
+  in_app '
+import urllib.request
+with urllib.request.urlopen("http://nccu-glitchtip:8000/", timeout=10) as r:
+    assert r.status == 200
+' >/dev/null 2>&1
+}
+# The app reaches the GlitchTip host named in SENTRY_DSN (the DSN itself stays in the container).
+_sentry_dsn_host() {
+  in_app '
+import os, urllib.parse, urllib.request
+dsn = urllib.parse.urlsplit(os.environ["SENTRY_DSN"])
+with urllib.request.urlopen(f"{dsn.scheme}://{dsn.hostname}:{dsn.port or 80}/", timeout=10) as r:
     assert r.status == 200
 ' >/dev/null 2>&1
 }
@@ -83,6 +115,13 @@ cmd_smoke() {
   check "Brain Agent endpoint /models" _llm_endpoint || return 1
   if [[ "$(search_backend)" == v4 && "$(planner_setting)" == on ]]; then
     check "nccu-ollama /api/version" _planner || return 1
+  fi
+  check "app log file state/logs/app/app.jsonl writable" _app_log_file || return 1
+  if [[ "$(monitoring_setting)" == on ]]; then
+    check_soft "nccu-glitchtip answers" _glitchtip
+    if [[ -n "$(env_get SENTRY_DSN)" ]]; then
+      check_soft "app reaches the SENTRY_DSN host" _sentry_dsn_host
+    fi
   fi
   if [[ $full == 1 ]]; then check "/api/ask end to end" _ask || return 1; fi
   log "smoke passed"

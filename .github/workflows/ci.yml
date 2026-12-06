@@ -69,19 +69,39 @@ jobs:
           for gpu in on off; do
             for mode in v4:on v4:off legacy:off; do
               for tunnel in "" "user@llm-host.example"; do
-                backend="${mode%:*}"; planner="${mode#*:}"
-                set_env NCCU_GPU "$gpu"; set_env SEARCH_BACKEND "$backend"; set_env PLANNER "$planner"
-                set_env LLM_TUNNEL_TARGET "$tunnel"
-                ./deploy.sh init >/dev/null
-                docker compose config -q
-                services="$(docker compose config --services | sort | tr '\n' ' ')"
-                echo "gpu=$gpu backend=$backend planner=$planner tunnel=${tunnel:+on}: $services"
-                h="$(docker compose config --hash nccu-postgres | awk '{print $2}')"
-                [ -z "$pg_hash" ] && pg_hash="$h"
-                [ "$h" = "$pg_hash" ] || { echo "nccu-postgres hash changed in this combination"; exit 1; }
-                if docker compose config --format json | jq -r '.services[].container_name // empty' | grep -v '^nccu-'; then
-                  echo "a container name does not start with the project name"; exit 1
-                fi
+                for monitoring in off on; do
+                  backend="${mode%:*}"; planner="${mode#*:}"
+                  set_env NCCU_GPU "$gpu"; set_env SEARCH_BACKEND "$backend"; set_env PLANNER "$planner"
+                  set_env LLM_TUNNEL_TARGET "$tunnel"; set_env MONITORING "$monitoring"
+                  ./deploy.sh init >/dev/null
+                  docker compose config -q
+                  services="$(docker compose config --services | sort | tr '\n' ' ')"
+                  echo "gpu=$gpu backend=$backend planner=$planner tunnel=${tunnel:+on} monitoring=$monitoring: $services"
+                  h="$(docker compose config --hash nccu-postgres | awk '{print $2}')"
+                  [ -z "$pg_hash" ] && pg_hash="$h"
+                  [ "$h" = "$pg_hash" ] || { echo "nccu-postgres hash changed in this combination"; exit 1; }
+                  cfg="$(docker compose config --format json)"
+                  if jq -r '.services[].container_name // empty' <<<"$cfg" | grep -v '^nccu-'; then
+                    echo "a container name does not start with the project name"; exit 1
+                  fi
+                  # images pulled from a registry are pinned by digest (ours are built: nccu-*)
+                  if jq -r '.services[].image // empty' <<<"$cfg" | grep -v '^nccu-' | grep -v '@sha256:'; then
+                    echo "an image is not pinned by digest"; exit 1
+                  fi
+                  # nccu-app runs as the deploy account; its only writable mount is the log directory
+                  uidgid="$(sed -n 's/^HOST_UID=//p' .env):$(sed -n 's/^HOST_GID=//p' .env)"
+                  jq -e --arg u "$uidgid" '.services["nccu-app"].user == $u' <<<"$cfg" >/dev/null ||
+                    { echo "nccu-app must run as HOST_UID:HOST_GID ($uidgid)"; exit 1; }
+                  rw="$(jq -c '[.services["nccu-app"].volumes[] | select(.read_only != true) | .target]' <<<"$cfg")"
+                  [ "$rw" = '["/logs"]' ] || { echo "nccu-app writable mounts: $rw (only /logs allowed)"; exit 1; }
+                  jq -e '.services["nccu-app"].tmpfs | any(startswith("/tmp:size="))' <<<"$cfg" >/dev/null ||
+                    { echo "nccu-app /tmp must be a size-capped tmpfs"; exit 1; }
+                  if [ "$monitoring" = on ]; then
+                    grep -q '^GLITCHTIP_DB_PASSWORD=[0-9a-f]\{48\}$' .env || { echo "init did not generate GLITCHTIP_DB_PASSWORD"; exit 1; }
+                    jq -e '.services["nccu-glitchtip"].ports[0].host_ip == "127.0.0.1"' <<<"$cfg" >/dev/null ||
+                      { echo "nccu-glitchtip must bind 127.0.0.1 only"; exit 1; }
+                  fi
+                done
               done
             done
           done
@@ -119,28 +139,25 @@ jobs:
           OPENAI_API_KEY: ci-dummy
           OPENAI_MODEL: ci-dummy
           OPENAI_BASE_URL: http://127.0.0.1:9/v1
-          # Known failures, skipped until the backend submodule includes harness-v2
-          # (CourseLangChain PR #10). Remove this list when the submodule pointer moves past it:
-          # - test_memory: one case (_count_steps) fails on the backend's main; fixed by 16e71ca
-          # - test_session_schedule: does not skip itself without a database; fixed by eab2a12
-          KNOWN_FAILING: test_memory test_session_schedule
+          # As in the backend's own CI: no database (tests that need one skip themselves),
+          # models offline (nothing is downloaded).
+          DATABASE_URL: postgresql://ci:ci@127.0.0.1:1/ci
+          HF_HUB_OFFLINE: "1"
         run: |
           uv sync --frozen
-          for name in $KNOWN_FAILING; do
-            # a renamed or removed test must not keep a stale entry here
-            [ -f "tests/$name.py" ] || { echo "KNOWN_FAILING lists $name, which does not exist"; exit 1; }
-          done
-          failed=""
-          for f in tests/test_*.py; do
-            name="$(basename "$f" .py)"
-            case " $KNOWN_FAILING " in
-              *" $name "*) echo "::warning::skipped $name (KNOWN_FAILING in ci.yml)"; continue ;;
-            esac
-            echo "::group::$name"
-            uv run python -m "tests.$name" || failed="$failed $name"
-            echo "::endgroup::"
-          done
-          if [ -n "$failed" ]; then echo "failed:$failed"; exit 1; fi
+          # the backend's runner: every tests/test_*.py in its own process; fails on any
+          # failure, crash or missing result line
+          uv run python -m tests
+      - name: harness tests with SEARCH_BACKEND=v4
+        working-directory: CourseLangChain
+        env:
+          OPENAI_API_KEY: ci-dummy
+          OPENAI_MODEL: ci-dummy
+          OPENAI_BASE_URL: http://127.0.0.1:9/v1
+          DATABASE_URL: postgresql://ci:ci@127.0.0.1:1/ci
+          HF_HUB_OFFLINE: "1"
+          SEARCH_BACKEND: v4
+        run: uv run python -m tests harness memory mcp output untrusted input_sanitizer brain_prompt
 
   frontend:
     runs-on: ubuntu-latest

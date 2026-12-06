@@ -7,12 +7,14 @@
 | 容器 | 主機埠 | 說明 |
 |---|---|---|
 | nccu-postgres | 127.0.0.1:15440 | ParadeDB（釘 digest，成品的 bm25 索引只能還原到同版 pg_search），volume nccu_pgdata |
-| nccu-app | 127.0.0.1:18010 | FastAPI，容器內 uid 10001 |
+| nccu-app | 127.0.0.1:18010 | FastAPI，以部署帳號的 uid（`HOST_UID`）執行；映像裡的檔案屬 uid 10001 |
 | nccu-web | 127.0.0.1:18090 | nginx + 前端；使用者從這裡進 |
 | nccu-ollama | 無 | v4 的規劃器（gemma4:e4b），profile planner |
 | nccu-llm-tunnel | 127.0.0.1:11435 | ssh 轉送遠端 ollama，profile llm-tunnel |
 | nccu-tunnel | 無 | Cloudflare Tunnel，profile cloudflare |
 | nccu-ops | 無 | 一次性容器，`./deploy.sh data` 用它跑 ops.deploy |
+| nccu-glitchtip | 127.0.0.1:18020 | GlitchTip 7.0.0（錯誤回報與通知信），profile monitoring，volume `nccu_glitchtip-uploads` |
+| nccu-glitchtip-db | 無 | GlitchTip 的 PostgreSQL 18，profile monitoring，volume `nccu_glitchtip-pg` |
 
 ```bash
 ./deploy.sh status
@@ -47,9 +49,9 @@ docker exec nccu-ollama ollama ps       # e4b 有沒有載入
 nvidia-smi
 ```
 
-規劃器可以關掉：`.env` 設 `PLANNER=off`，`./deploy.sh init` 後 `./deploy.sh up`。v5 改用原句與規則搜尋，品質較差，但不需要 nccu-ollama 的記憶體與 VRAM。和線上服務共用 GPU 的測試環境請同時設 `V4_DEVICE=cpu`，避免多載一份模型把線上擠到 OOM。
+規劃器可以關掉：`.env` 設 `PLANNER=off`，`./deploy.sh init` 後 `./deploy.sh up`。v5 改用原句與規則搜尋，品質較差，但不需要 nccu-ollama 的記憶體與 VRAM。和線上服務共用 GPU 的測試環境請同時設 `V4_DEVICE=cpu`，避免多載一份模型把線上擠到 OOM。已經在跑的 nccu-ollama 不會自己停，要另外 `docker compose --profile planner rm -sf nccu-ollama`（見「安全檢查」的 profile 說明）。
 
-手動回滾到舊檢索（只在 v5 出問題時用）：`.env` 改 `SEARCH_BACKEND=legacy`，`./deploy.sh init`，再 `./deploy.sh up`（會補下載 bge）。nccu-ollama 不再在 profile 裡，會被移除。問題排除後改回 `v4`。
+手動回滾到舊檢索（只在 v5 出問題時用）：`.env` 改 `SEARCH_BACKEND=legacy`，`./deploy.sh init`，再 `./deploy.sh up`（會補下載 bge）。nccu-ollama 不再在 profile 裡，但不會自己停，要另外 `docker compose --profile planner rm -sf nccu-ollama`。問題排除後改回 `v4`。
 
 ## 資料成品
 
@@ -70,7 +72,10 @@ ops.deploy 先把新版匯入 `academic_next`、檢查、再改名切換，舊�
 
 - 映像層：docker 若用 containerd snapshotter，映像層在根分割區（`/var/lib/containerd`），不在 docker 的 data-root。GPU 版 app 映像約 9 GB，所以只留目前與上一版（`./deploy.sh prune`）。
 - 映像裡屬某個 uid 的檔案會算進主機上同 uid 帳號的根分割區配額。app 映像用 uid 10001 就是為了避開，這個 uid 在主機上不要有帳號。
-- volume、容器 log 在 docker 的 data-root；`state/`（資料暫存最多三份成品）跟著這個 repo 的位置。
+- 所以 nccu-app 和 nccu-ops 一樣，執行時才換成部署帳號的 uid（compose 的 `user: HOST_UID:HOST_GID`），不用部署帳號的 uid 重新 build 映像（build arg `APP_UID`）。部署帳號在根分割區有磁碟配額時，這點很重要：app 映像光 `.venv` 就約 5.4 GB，prune 保留兩版，加上 build 中的一版，映像層若屬部署帳號，很容易超過配額，build 失敗。執行時換 uid 不改映像層的擁有者，不佔配額。容器的可寫層也在根分割區，所以 app 的 `/tmp`（`HOME`、torch 快取）掛成 tmpfs（上限 1 GB，用的是記憶體），不寫進可寫層。
+- app 對映像裡屬 uid 10001 的程式檔只有「其他人」的權限，所以 CourseLangChain/ 的檔案要是其他人可讀。在 umask 077 下 clone，檔案會是 600，build 出的映像 app 讀不到；`./deploy.sh init` 會檢查並停下，修法是 `chmod -R a+rX CourseLangChain`。
+- volume、容器 log 在 docker 的 data-root；`state/`（資料暫存最多三份成品、app 的 log 檔）跟著這個 repo 的位置。
+- GlitchTip 的 volume（`nccu_glitchtip-pg`）也在 data-root，保留 30 天的事件。用量：`docker system df -v | grep glitchtip`。
 
 ## 安全檢查
 
@@ -85,11 +90,20 @@ deploy.sh 每次啟動容器前會檢查下面兩件事，不符合就停下，�
 
 容器與映像的名稱一律是「專案名-服務」，由 `COMPOSE_PROJECT_NAME` 一個值決定，所以同一台主機上的測試組有自己的映像，`./deploy.sh prune` 只刪自己專案的映像，而且不刪任何容器正在用的。deploy.sh 一律以 `-p` 指定專案；shell 裡匯出的 `COMPOSE_PROJECT_NAME`、`COMPOSE_FILE`、`COMPOSE_PROFILES` 若和 `.env` 不同，會直接停下。
 
-容器要讀的目錄（`state/contract`、新建的模型目錄）一律設成 755，不受操作者的 umask 影響；`state/` 本身與其他子目錄是 700。
+容器要讀的目錄（`state/contract`、新建的模型目錄）一律設成 755，不受操作者的 umask 影響；`state/` 本身與其他子目錄是 700，包括 app 寫 log 的 `state/logs/app`。HOST_UID 或 HOST_GID 是 0 時 init 會拒絕：app 與 nccu-ops 不以 root 執行。
 
 容器名稱一律是「專案名-服務」，由 `COMPOSE_PROJECT_NAME` 一個值決定。舊版的 `CONTAINER_PREFIX` 已經不用，`.env` 裡若還有、而且和專案名不同，init 會要求刪掉。
 
-`--remove-orphans`：update 與 up 會移除目前 profile 沒有開的服務的容器。Cloudflare Tunnel 要用 `.env` 的 `CLOUDFLARE_TUNNEL=on` 開，不要手動 `docker compose --profile cloudflare up`，否則下一次 update 會把它移除，對外服務會中斷。
+profile 關掉時，容器不會自己停。update 與 up 的 `--remove-orphans` 只移除 compose.yml 裡已經沒有定義的服務（例如回滾到沒有那個服務的版本）；profile 沒開的服務仍有定義，不算 orphan（部署主機上的 docker compose 5.8.1 實測）。所以關掉下表的設定、`./deploy.sh init && ./deploy.sh up` 之後，要另外移除那一組容器：
+
+| 關掉 | 再執行 |
+|---|---|
+| `PLANNER=off` 或 `SEARCH_BACKEND=legacy` | `docker compose --profile planner rm -sf nccu-ollama` |
+| `LLM_TUNNEL_TARGET` 清空 | `docker compose --profile llm-tunnel rm -sf nccu-llm-tunnel` |
+| `CLOUDFLARE_TUNNEL=off` | `docker compose --profile cloudflare rm -sf nccu-tunnel` |
+| `MONITORING=off` | `docker compose --profile monitoring rm -sf nccu-glitchtip nccu-glitchtip-db` |
+
+Cloudflare Tunnel 要用 `.env` 的 `CLOUDFLARE_TUNNEL=on` 開，不要手動 `docker compose --profile cloudflare up`：手動起的不在 `COMPOSE_PROFILES` 裡，update 不會管它，不會更新也不會停。
 
 `SMOKE_HEALTH_TIMEOUT`（預設 300 秒）：smoke 等 `/api/health` 的時間。GPU 版啟動要載入 e5、重排與 CPU 備援。
 
@@ -108,6 +122,59 @@ error log 只留 `crit` 以上。nginx 在 `error` 等級記上游錯誤（連�
 
 真的需要 nginx 的錯誤原文時，只在測試組把 `error_log` 暫時改成 `error`，查完改回並重建該組；不要在正式組改，因為 `docker logs` 無法只刪掉其中幾行。
 
+## Log
+
+| 來源 | 存在哪裡 | 保留 |
+|---|---|---|
+| nccu-app | stdout（`docker compose logs`），以及 `state/logs/app/app.jsonl` | 檔案每天午夜輪替，留 `LOG_RETENTION_DAYS`（預設 14）天，由 app 自己刪舊檔，不用 crontab |
+| nccu-web（nginx） | 只有 stdout | docker json-file，每個容器 50m×3 |
+| 其他容器 | 只有 stdout | 同上 |
+
+- app 的每一行是一個 JSON 物件，有 `request_id`。提問只記雜湊與長度；提問、session id、Moodle 帳密就算出現在例外訊息裡，也會換成 `<redacted>`。
+- nccu-app 以部署帳號的 uid 執行，所以 log 檔屬部署帳號；`state/logs/app` 是 700，群組與其他人進不去。不需要 ACL、setgid 或 root 權限。
+- nccu-app 能寫的掛載只有 `state/logs/app`。contract 與 HF 快取（掛在 `/hf`，`HF_HOME=/hf`，和 `./deploy.sh models` 相同）都是唯讀；docker socket 與 tunnel 私鑰沒有掛進 app。`HOME=/tmp`：映像的 `/home/user` 只有 uid 10001 進得去。
+- 限制：容器重建時（`update` 換版、`--force-recreate`），`docker compose logs` 會清空。app 有檔案可以查；nginx 沒有，重建之前的存取紀錄就沒了。nginx 很少重建，而且存取紀錄不記提問，所以不另外寫檔。要保留某段 nginx 紀錄，就在重建前先存下來：`docker compose logs --no-color nccu-web > 檔名`。
+
+用使用者回報的錯誤編號找同一個請求：
+
+```bash
+id=<錯誤編號，前 8 碼也可以>
+docker compose logs --no-color nccu-web | grep "$id"
+grep -h "$id" state/logs/app/app.jsonl* | jq -c '{ts, level, logger, msg, exc_type}'
+```
+
+GlitchTip 裡用 tag `request_id` 搜尋。
+
+## 錯誤通知（GlitchTip）
+
+`MONITORING=on` 時起 nccu-glitchtip 與 nccu-glitchtip-db。app 把 ERROR 以上的錯誤送過去，GlitchTip 依告警設定寄信。送出去的事件不含請求內容、查詢字串、cookie 與區域變數。介面只綁 127.0.0.1，不經 nginx，也不經 Cloudflare。
+
+第一次設定：
+
+1. `.env` 設 `MONITORING=on`，`./deploy.sh init`（產生 `GLITCHTIP_DB_PASSWORD`、`GLITCHTIP_SECRET_KEY`），`./deploy.sh up`。已經部署過這一版時，這一步只會新增 GlitchTip 的兩個容器；第一次換到這一版時，nccu-app 也會因為新的環境變數與 `/logs` 掛載重建一次。
+2. 在自己的電腦開 `ssh -L 18020:127.0.0.1:18020 <部署主機>`，用瀏覽器開 http://localhost:18020 。
+3. 建管理員：`docker compose exec nccu-glitchtip ./manage.py createsuperuser`，信箱填 `ALERT_EMAIL_TO` 的地址。之後不能再自己註冊。信箱要是一般網域：`.invalid`、`.test`、`.local` 這類保留網域會讓 GlitchTip 讀使用者資料時回 500，介面一片空白。
+4. 登入後建組織與專案（平台選 Python），複製 DSN，把 host 換成 `nccu-glitchtip:8000`，例如 `http://<key>@nccu-glitchtip:8000/1`，填進 `.env` 的 `SENTRY_DSN`。
+5. `./deploy.sh up`：nccu-app 的設定變了，會重建一次（中斷時間見下方的「app 重建」）。smoke 會確認 app 連得到 GlitchTip，但不會送出事件。
+6. Email 告警：
+   - Gmail 應用程式密碼由使用者自己產生、自己填進 `.env`，做法見 README 的「錯誤通知信」。
+   - 在專案設定的 Alerts 加一條規則，收件人選自己。
+   - 寄測試信：`docker compose exec nccu-glitchtip ./manage.py sendtestemail <收件地址>`。
+
+保留 30 天（`GLITCHTIP_RETENTION_DAYS`），uptime 監測與 log 收集都關掉。版本釘在 7.0.0 的 digest。
+
+smoke 對 GlitchTip 的兩項（GlitchTip 有回應、app 連得到 SENTRY_DSN 的主機）只會警告，不算失敗：監控壞掉不能讓 app 的 `update` 被回滾。app 的 log 檔寫不進去則算失敗。
+
+回滾到加入 monitoring 之前的版本時，舊的 compose 沒有這兩個服務，`--remove-orphans` 會移除 nccu-glitchtip 與 nccu-glitchtip-db（volume 保留）；回到新版後會再建回來，事件資料還在。
+
+測試組：`SENTRY_DSN` 預設留空，`MONITORING=off`。正式的 GlitchTip 只綁主機的 127.0.0.1，測試組的容器連不到。要測錯誤回報時，在測試組自己開 `MONITORING=on`（測試組本來就有自己的 `COMPOSE_PROJECT_NAME`，另外改 `GLITCHTIP_PORT`），`SENTRY_ENVIRONMENT=test`，測完照下面「關掉」的步驟移除這組的兩個容器，再 `docker volume rm <測試組專案名>_glitchtip-pg <測試組專案名>_glitchtip-uploads`。
+
+關掉：`MONITORING=off`、`SENTRY_DSN` 清空，`./deploy.sh init && ./deploy.sh up`，再 `docker compose --profile monitoring rm -sf nccu-glitchtip nccu-glitchtip-db`。最後這一步不能省，否則 GlitchTip 會繼續跑（見「安全檢查」的 profile 說明）。volume 保留；確定不要了再 `docker volume rm nccu_glitchtip-pg nccu_glitchtip-uploads`。
+
+### app 重建
+
+`.env` 裡和 nccu-app 有關的設定一改，`up` 就會重建它。新容器要等 lifespan 載入完才開始服務：先驗 contract，再載入 e5，GPU 版還要載入重排與 CPU 備援。模型都從本機快取離線載入，所以中斷只有十幾秒：正式組（GPU）上次重建後 10.7 秒啟動完成，nginx 在前 10 秒回 502；CPU 測試組量到最長 10.5 秒沒有回應。compose 的 `start_period`（300 秒）與 `SMOKE_HEALTH_TIMEOUT` 是冷啟動時的上限，不是平常要等的時間。
+
 ## 出問題時
 
 | 現象 | 先看 |
@@ -117,3 +184,5 @@ error log 只留 `crit` 以上。nginx 在 `error` 等級記上游錯誤（連�
 | app 起不來 | contract 與資料庫不符會拒絕啟動：`docker compose run --rm nccu-ops status`，必要時 `./deploy.sh data` |
 | 規劃器很慢 | `nvidia-smi` 看 GPU 是否被別的程式佔滿；`docker exec nccu-ollama ollama ps` |
 | `deploy.sh` 說另一個在跑 | 確認沒有在跑之後刪掉 `state/.lock` |
+| smoke 說 app 的 log 檔不能寫 | `docker compose exec nccu-app id` 要是部署帳號的 uid；`ls -ld state/logs/app` 要是部署帳號、700；重跑 `./deploy.sh init` |
+| 收不到通知信 | `docker compose logs --tail 100 nccu-glitchtip`；`GLITCHTIP_EMAIL_URL` 空白時信只印在這裡 |

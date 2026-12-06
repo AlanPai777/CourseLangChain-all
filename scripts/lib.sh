@@ -100,6 +100,7 @@ INT_SETTINGS=(
   SMOKE_HEALTH_TIMEOUT:300:1:86400 AGENT_TIMEOUT_SEC:600:1:86400 AGENT_MAX_STEPS:8:1:1000
   RRF_K:60:1:100000 RRF_CANDIDATES:50:1:100000
   HOST_UID::0:2147483647 HOST_GID::0:2147483647
+  GLITCHTIP_PORT:18020:1:65535
 )
 
 # int_spec KEY -> "DEFAULT:MIN:MAX" (DEFAULT may be empty)
@@ -170,11 +171,13 @@ state_subdir() {
   chmod "$2" "$STATE_DIR/$1"
 }
 
+
 # ── flags ───────────────────────────────────────────────────────────────
 
 gpu_setting()     { local v; v="$(env_get NCCU_GPU)"; echo "${v:-auto}"; }
 search_backend()  { local v; v="$(env_get SEARCH_BACKEND)"; echo "${v:-v4}"; }
 planner_setting() { local v; v="$(env_get PLANNER)"; echo "${v:-on}"; }
+monitoring_setting() { local v; v="$(env_get MONITORING)"; echo "${v:-off}"; }
 cloudflare_on()   { [[ "$(env_get CLOUDFLARE_TUNNEL)" == "on" ]]; }
 tunnel_target()   { env_get LLM_TUNNEL_TARGET; }
 
@@ -212,12 +215,14 @@ use_gpu() {
   esac
 }
 
-# compose_profiles BACKEND PLANNER(on|off) TUNNEL_TARGET CLOUDFLARE(on|off) -> comma list.
+# compose_profiles BACKEND PLANNER(on|off) TUNNEL_TARGET CLOUDFLARE(on|off) [MONITORING(on|off)]
+# -> comma list.
 compose_profiles() {
-  local backend="$1" planner="$2" target="$3" cloudflare="$4" p=()
+  local backend="$1" planner="$2" target="$3" cloudflare="$4" monitoring="${5:-off}" p=()
   if [[ "$backend" == "v4" && "$planner" == "on" ]]; then p+=(planner); fi
   if [[ -n "$target" ]]; then p+=(llm-tunnel); fi
   if [[ "$cloudflare" == "on" ]]; then p+=(cloudflare); fi
+  if [[ "$monitoring" == "on" ]]; then p+=(monitoring); fi
   local IFS=,
   echo "${p[*]}"
 }

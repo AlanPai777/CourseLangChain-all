@@ -49,6 +49,9 @@ case "$1" in
         echo "up -p $project $*" >> "$UP_LOG" ;;
       *) exit 0 ;;
     esac ;;
+  volume)
+    # FAKE_NO_VOLUMES=1: no volume exists (default: every volume exists)
+    [[ "${FAKE_NO_VOLUMES:-0}" != 1 ]] ;;
   *) exit 0 ;;
 esac
 EOF
@@ -209,6 +212,40 @@ eq "$(mode "$ROOT/state/contract")" 755 "state/contract readable by uid 10001"
 eq "$(mode "$ROOT/state/hf")" 755 "new HF cache readable"
 eq "$(mode "$ROOT/state/releases")" 700 "release copies owner only"
 
+section "state/logs/app: the app writes there as the deploy account, nobody else gets in"
+(
+  umask 022
+  printf 'HF_CACHE_DIR=./state/hf\nOLLAMA_DIR=./state/ollama\n' > "$ENV_FILE"
+  rm -rf "$ROOT/state/logs"
+  make_dirs
+)
+eq "$(mode "$ROOT/state/logs")|$(mode "$ROOT/state/logs/app")" "700|700" "state/logs and state/logs/app are 700 whatever the umask"
+eq "$(stat -c %u "$ROOT/state/logs/app" 2>/dev/null || stat -f %u "$ROOT/state/logs/app")" "$(id -u)" "owned by the account that ran init"
+
+section "compose: nccu-app runs as the deploy account, only /logs is writable"
+app_block="$(awk '/^  nccu-app:/{on=1; print; next} on && /^  [a-z]/{exit} on' "$HERE/../compose.yml")"
+eq "$(grep -c '^    user: "${HOST_UID:?HOST_UID 未設定}:${HOST_GID:?HOST_GID 未設定}"$' <<<"$app_block")" 1 "user: HOST_UID:HOST_GID"
+mounts="$(awk '/^    volumes:/{on=1; next} on && /^    [a-z]/{on=0} on && /^      - /{sub(/^      - /, ""); print}' <<<"$app_block")"
+eq "$(grep -v ':ro$' <<<"$mounts")" "./state/logs/app:/logs" "every other mount is read-only"
+eq "$(grep -c '/hf:ro$' <<<"$mounts")" 1 "HF cache mounted at /hf"
+eq "$(grep -cE '^      (HOME: /tmp|HF_HOME: /hf|HF_HUB_OFFLINE: "1")$' <<<"$app_block")" 3 "HOME=/tmp, HF_HOME=/hf, offline"
+eq "$(grep -cE '^      USER: [a-z]' <<<"$app_block")" 1 "USER set: the uid has no passwd entry and torch calls getpass.getuser()"
+eq "$(grep -cE '^      - /tmp:size=[0-9]+[kmg],mode=1777$' <<<"$app_block")" 1 "/tmp is a size-capped tmpfs, not the writable layer"
+
+section "env_problems: the app's source must be readable by other users"
+mkdir -p "$ROOT/CourseLangChain/tools" "$ROOT/CourseLangChain/.git"
+printf 'x\n' > "$ROOT/CourseLangChain/app.py"; printf 'x\n' > "$ROOT/CourseLangChain/tools/t.py"
+printf 'x\n' > "$ROOT/CourseLangChain/.git/config"
+chmod 644 "$ROOT/CourseLangChain/app.py" "$ROOT/CourseLangChain/tools/t.py"; chmod 600 "$ROOT/CourseLangChain/.git/config"
+printf 'COMPOSE_PROJECT_NAME=nccu-test\n' > "$ENV_FILE"
+eq "$(env_problems | grep -c 'not readable by other users')" 0 "644 files: fine (.git is not checked)"
+chmod 600 "$ROOT/CourseLangChain/tools/t.py"
+eq "$(env_problems | grep -c '^CourseLangChain/tools/t.py is not readable by other users')" 1 "a 600 file is named"
+chmod 644 "$ROOT/CourseLangChain/tools/t.py"; chmod 700 "$ROOT/CourseLangChain/tools"
+eq "$(env_problems | grep -c '^CourseLangChain/tools is not readable by other users')" 1 "a 700 directory is named"
+rm -rf "$ROOT/CourseLangChain"
+eq "$(grep -c 'HF_HOME=/hf' "$HERE/../scripts/models.sh")" 1 "models.sh downloads into the same HF_HOME"
+
 section "manifest sha256 without jq"
 cat > "$TMP/manifest.json" <<'JSON'
 {
@@ -295,6 +332,25 @@ printf 'COMPOSE_PROJECT_NAME=nccu-test\nAGENT_TIMEOUT_SEC=ten\n' > "$ENV_FILE"
 r="$(run _ask)"
 eq "$(rc_of "$r")|$(has "$r" "AGENT_TIMEOUT_SEC")" "1|yes" "AGENT_TIMEOUT_SEC=ten refused"
 
+section "smoke: GlitchTip only warns, the app's own checks still fail"
+printf 'COMPOSE_PROJECT_NAME=nccu-test\nMONITORING=on\nSENTRY_DSN=http://k@nccu-glitchtip:8000/1\n' > "$ENV_FILE"
+smoke_with() {   # smoke_with GLITCHTIP_RC APP_LOG_RC: cmd_smoke with every check stubbed
+  local gt_rc="$1" log_rc="$2"
+  (
+    wait_healthy() { :; }; _health_backend() { :; }; _terms_current() { :; }; _course_card() { :; }
+    _llm_endpoint() { :; }; _planner() { :; }
+    _app_log_file() { return "$log_rc"; }; _glitchtip() { return "$gt_rc"; }; _sentry_dsn_host() { return "$gt_rc"; }
+    cmd_smoke
+  )
+}
+r="$(run smoke_with 1 0)"
+eq "$(rc_of "$r")|$(has "$r" "smoke WARN nccu-glitchtip answers")|$(has "$r" "smoke WARN app reaches the SENTRY_DSN host")" \
+  "0|yes|yes" "GlitchTip down: two warnings, smoke still passes (no rollback)"
+r="$(run smoke_with 0 1)"
+eq "$(rc_of "$r")|$(has "$r" "smoke FAIL app log file")" "1|yes" "app log file not writable: smoke fails"
+r="$(run smoke_with 0 0)"
+eq "$(rc_of "$r")|$(has "$r" "WARN")" "0|no" "all fine: no warning"
+
 section "env_problems checks every numeric setting"
 printf "${base}COMPOSE_PROJECT_NAME=nccu-test\nWEB_PORT=70000\nPG_PORT=15440\nAGENT_TIMEOUT_SEC=ten\nRRF_K=0\nHOST_UID=abc\nHOST_GID=1000\n" > "$ENV_FILE"
 probs="$(env_problems)"
@@ -339,6 +395,43 @@ section "build_hash fails when the build block is missing (instead of hashing no
 printf 'name: x\nservices:\n  nccu-app:\n    image: x\n' > "$TMP/cfg.yml"
 r="$(FAKE_CONFIG="$TMP/cfg.yml" run build_hash nccu-app)"
 eq "$(rc_of "$r")|$(has "$r" "nccu-app")" "1|yes" "no build block: error naming the service"
+
+section "init: GlitchTip secrets only with MONITORING=on, never over an existing database"
+printf 'COMPOSE_PROJECT_NAME=nccu\nHOST_UID=1000\nHOST_GID=1000\nPOSTGRES_PASSWORD=x\nMONITORING=off\nGLITCHTIP_DB_PASSWORD=\nGLITCHTIP_SECRET_KEY=\n' > "$ENV_FILE"
+r="$(FAKE_NO_VOLUMES=1 run fill_defaults)"
+eq "$(rc_of "$r")|$(env_get GLITCHTIP_DB_PASSWORD)|$(env_get GLITCHTIP_SECRET_KEY)" "0||" "MONITORING=off: nothing generated"
+env_set MONITORING on
+r="$(run fill_defaults)"      # the fake docker reports every volume as existing
+eq "$(rc_of "$r")|$(has "$r" "glitchtip-pg")|$(env_get GLITCHTIP_DB_PASSWORD)" "1|yes|" \
+  "volume exists, password empty: refused, no new password"
+r="$(FAKE_NO_VOLUMES=1 run fill_defaults)"
+eq "$(rc_of "$r")" 0 "no volume: generated"
+eq "$(env_get GLITCHTIP_DB_PASSWORD | grep -cE '^[0-9a-f]{48}$')" 1 "GLITCHTIP_DB_PASSWORD is 48 hex"
+eq "$(env_get GLITCHTIP_SECRET_KEY | grep -cE '^[0-9a-f]{64}$')" 1 "GLITCHTIP_SECRET_KEY is 64 hex"
+env_set GLITCHTIP_DB_PASSWORD keepme; env_set GLITCHTIP_SECRET_KEY keepkey
+r="$(run fill_defaults)"
+eq "$(rc_of "$r")|$(env_get GLITCHTIP_DB_PASSWORD)|$(env_get GLITCHTIP_SECRET_KEY)" "0|keepme|keepkey" "existing values kept"
+
+section "env_problems: the containers never run as root"
+for pair in "0 1010" "1010 0"; do
+  read -r u g <<<"$pair"
+  printf 'COMPOSE_PROJECT_NAME=nccu-test\nHOST_UID=%s\nHOST_GID=%s\n' "$u" "$g" > "$ENV_FILE"
+  eq "$(env_problems | grep -c 'must not be 0')" 1 "HOST_UID=$u HOST_GID=$g refused"
+done
+printf 'COMPOSE_PROJECT_NAME=nccu-test\nHOST_UID=1010\nHOST_GID=1010\n' > "$ENV_FILE"
+eq "$(env_problems | grep -c 'must not be 0')" 0 "1010:1010 accepted"
+
+section "init notes: a mail URL without a sender address"
+printf 'COMPOSE_PROJECT_NAME=nccu-test\nMONITORING=on\nSENTRY_DSN=x\nGLITCHTIP_EMAIL_URL=smtp+tls://u:p@smtp.example.com:587\nGLITCHTIP_FROM_EMAIL=\n' > "$ENV_FILE"
+eq "$(monitoring_notes 2>&1 | grep -c 'GLITCHTIP_FROM_EMAIL is empty')" 1 "warns: mails would come from glitchtip@localhost"
+env_set GLITCHTIP_FROM_EMAIL sender@example.com
+eq "$(monitoring_notes 2>&1 | grep -c WARN)" 0 "URL and sender set: no warning"
+
+section "env_problems: MONITORING and GLITCHTIP_PORT"
+printf 'COMPOSE_PROJECT_NAME=nccu-test\nMONITORING=yes\nGLITCHTIP_PORT=70000\n' > "$ENV_FILE"
+probs="$(env_problems)"
+eq "$(grep -c '^MONITORING must be on or off' <<<"$probs")" 1 "MONITORING=yes refused"
+eq "$(grep -c '^GLITCHTIP_PORT' <<<"$probs")" 1 "GLITCHTIP_PORT out of range"
 
 section "init: existing volume and no password points at COMPOSE_PROJECT_NAME first"
 printf 'COMPOSE_PROJECT_NAME=nccu\nHOST_UID=1000\nHOST_GID=1000\n' > "$ENV_FILE"

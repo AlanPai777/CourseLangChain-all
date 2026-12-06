@@ -14,6 +14,8 @@
 
 ## 第一次部署
 
+clone 時 shell 的 umask 不要是 077：app 以部署帳號的 uid 執行，讀映像裡的程式檔用的是「其他人」的權限（init 會檢查）。
+
 ```bash
 git clone --recurse-submodules https://github.com/NCCU-AI-SYSTEM/CourseLangChain-all.git
 cd CourseLangChain-all
@@ -61,6 +63,8 @@ scp -r <部署主機>:<放成品的資料夾>/115-1_20261130-1131 /data/nccu-rel
 | `OPENAI_BASE_URL`、`OPENAI_MODEL`、`OPENAI_API_KEY` | 任何 OpenAI 相容端點 | Brain Agent 用的模型 |
 | `LLM_TUNNEL_TARGET` | `user@host` 或空白 | 有值時起 nccu-llm-tunnel，用 ssh 轉送遠端主機的 ollama，見 [llm-tunnel/README.md](llm-tunnel/README.md) |
 | `CLOUDFLARE_TUNNEL` | `off`（預設）、`on` | 起 Cloudflare Tunnel，要填 `TUNNEL_TOKEN` |
+| `MONITORING` | `off`（預設）、`on` | 起 GlitchTip（錯誤回報與通知信），第一次設定見 [OPERATIONS.md](OPERATIONS.md) 的「錯誤通知」 |
+| `SENTRY_DSN` | GlitchTip 專案的 DSN 或空白 | 有值時 app 把錯誤送到 GlitchTip；空白時不送 |
 | `HF_CACHE_DIR`、`OLLAMA_DIR` | 路徑 | 模型放哪裡；預設在 `state/` 底下 |
 
 ## 更新
@@ -100,7 +104,7 @@ deploy.sh 每次啟動容器前會檢查兩件事，詳見 [OPERATIONS.md](OPERA
 
 ## 錯誤通知信（Gmail）
 
-錯誤記錄（下一個 PR 會加入 GlitchTip 與 monitoring profile）上線後，GlitchTip 會用 Gmail 寄通知。應用程式密碼由使用者自己產生、自己填：
+`MONITORING=on` 時，GlitchTip 用 Gmail 寄錯誤通知。應用程式密碼由使用者自己產生、自己填：
 
 1. Google 帳戶開啟兩步驟驗證。
 2. 在 Google 帳戶的安全性頁面新增一組應用程式密碼，名稱填 nccu-glitchtip，複製 16 碼。
@@ -109,8 +113,9 @@ deploy.sh 每次啟動容器前會檢查兩件事，詳見 [OPERATIONS.md](OPERA
    - `GLITCHTIP_FROM_EMAIL=<Gmail 帳號>`
    - `ALERT_EMAIL_TO=<收件地址>`
 4. 確認 `.env` 權限是 600。
+5. `./deploy.sh init && ./deploy.sh up`（只會重建 nccu-glitchtip），再照 OPERATIONS.md 寄一封測試信。
 
-收件地址與帳號只放在部署主機的 `.env`，不要寫進這個 repo、文件、issue 或 log。
+沒填 `GLITCHTIP_EMAIL_URL` 時，通知信只印在 nccu-glitchtip 的 log，不會寄出。收件地址與帳號只放在部署主機的 `.env`，不要寫進這個 repo、文件、issue 或 log。
 
 ## 開發這個 repo
 
@@ -130,4 +135,4 @@ HOST_DENYLIST="..." bash scripts/check-public.sh --history
 | `models.lock`、`data.lock` | 模型版本、資料成品版本 |
 | `gateway/nginx.conf` | 掛進 nccu-web：`/api/` 轉 nccu-app，SSE 不緩衝 |
 | `llm-tunnel/` | ssh 轉送的映像與說明 |
-| `state/` | 不進 git：線上 contract、資料暫存、部署紀錄、預設的模型目錄 |
+| `state/` | 不進 git：線上 contract、資料暫存、部署紀錄、app 的 log 檔、預設的模型目錄 |

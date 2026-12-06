@@ -1,89 +1,133 @@
-# 🚀 Project Setup Guide
+# NCCU 選課助理：部署
 
-This guide will help you quickly set up and run both the frontend and backend services.
+這個 repo 把後端 [CourseLangChain](https://github.com/NCCU-AI-SYSTEM/CourseLangChain) 與前端 [CourseLangChain-frontend](https://github.com/NCCU-AI-SYSTEM/CourseLangChain-frontend) 以 submodule 釘住版本，用一支 `./deploy.sh` 完成部署、更新與回滾。正式環境就是這個 repo 的一份 checkout。
 
----
+日常操作與疑難排解見 [OPERATIONS.md](OPERATIONS.md)。
 
-## 📦 1. Clone the repository
+## 需要什麼
 
-After cloning the repository, run:
+- Linux 主機，docker 與 docker compose 2.20 以上（GPU 模式要 2.30 以上），git、curl、openssl、awk。主機上不用裝 Python 或 jq。
+- 有 NVIDIA GPU 時另裝 NVIDIA Container Toolkit；沒有 GPU 也能跑，e5 改在 CPU，不做重排。
+- 一個 OpenAI 相容的 LLM 端點給 Brain Agent（自架的 ollama、雲端 API 都可以）。
+- 資料成品（見下一節）。
+- 磁碟：GPU 版 app 映像約 9 GB，CPU 版約 2.3 GB；模型約 4 GB；一份資料成品約 270 MB，資料庫另需數 GB。
 
-```bash
-git submodule update --init --recursive
-```
-
----
-
-## ⚙️ 2. Configure Environment Variables
-
-Copy the example environment file:
+## 第一次部署
 
 ```bash
-cp CourseLangChain/.env.example CourseLangChain/.env
+git clone --recurse-submodules https://github.com/NCCU-AI-SYSTEM/CourseLangChain-all.git
+cd CourseLangChain-all
+./deploy.sh init        # 產生 .env，列出還要填的值
+vi .env                 # 至少填 DATA_SOURCE、OPENAI_BASE_URL、OPENAI_MODEL
+./deploy.sh init        # 再檢查一次，沒問題就寫好 compose 設定
+./deploy.sh up          # build、下載模型、載入資料、啟動、smoke（會實際問一題）
 ```
 
-Then edit `CourseLangChain/.env` and update the `MODEL` value if needed.
+`up` 每一步都可以重跑，已經完成的會跳過：
 
----
+| 步驟 | 做什麼 | 重跑時 |
+|---|---|---|
+| init | `.env` 不存在就從 `.env.example` 複製（權限 600）；補 `HOST_UID`、`HOST_GID`；`POSTGRES_PASSWORD` 空白而且資料庫還沒建立時隨機產生 | 只補缺的鍵，不覆寫已有的值 |
+| build | 建 app、web 映像，標籤是 submodule 的 commit 加上 build 設定的短 hash（例如 `nccu-app:4272536-gpu-f44a2c`） | 標籤已存在就跳過 |
+| models | 依 `models.lock` 下載 HuggingFace 模型與規劃器模型，核對版本 | 已有就跳過；版本不符就停下 |
+| data | 依 `data.lock` 核對成品的 sha256，用 ops.deploy 載入資料庫 | 資料庫已是同一版就不匯入 |
+| 啟動 | `docker compose up -d` | 只重建有變的容器 |
+| smoke | 健康檢查、學期、一門課的資料、LLM 端點、規劃器；`up` 另外實際問一題 | |
 
-## 🤖 3. Start Ollama
+完成後服務在 `http://127.0.0.1:18090`（只綁本機）。對外用 Cloudflare Tunnel，見下面的開關。
 
-Run the Ollama container:
+## 資料成品
+
+成品由 [CourseDataPrep](https://github.com/NCCU-AI-SYSTEM/CourseDataPrep) 的 `prep.release` 產生，一學期一份，內容包含教學評鑑留言等不適合公開的資料，所以不放在任何公開位置，也不進 git。
+
+取得方式：向專案管理者索取，或從現有的部署主機複製，例如
 
 ```bash
-docker run -d -v ollama:/root/.ollama -p 11434:11434 --name ollama ollama/ollama
+scp -r <部署主機>:<放成品的資料夾>/115-1_20261130-1131 /data/nccu-releases/
 ```
 
-Pull the model specified in your `.env`:
+`.env` 的 `DATA_SOURCE` 指向放成品的資料夾（上例是 `/data/nccu-releases`），底下要有 `data.lock` 指定的 `<RELEASE>/manifest.json`。也可以是 https 網址，結構相同。`./deploy.sh data` 會先比對 `manifest.json` 的 sha256 與 `data.lock`，不符就停下。
+
+## 不同機器的設定
+
+都寫在 `.env`，改完跑 `./deploy.sh init`（會更新 `.env` 末尾由 deploy.sh 管理的區塊），再 `./deploy.sh up`。
+
+| 變數 | 值 | 效果 |
+|---|---|---|
+| `NCCU_GPU` | `auto`（預設）、`on`、`off` | `on` 時疊上 `compose.gpu.yml`：app 用 CUDA 版 torch，app 與規劃器使用 GPU。`auto` 依 `nvidia-smi` 與 docker 的 nvidia runtime 判斷 |
+| `SEARCH_BACKEND` | `v4`（預設） | v5 檢索（設定名稱沿用 v4）：規劃器、e5 與重排。`legacy` 是舊的 bge 檢索，只當手動回滾開關 |
+| `PLANNER` | `on`（預設）、`off` | on 起 nccu-ollama 跑規劃器；off 不起，v5 改用原句與規則搜尋（記憶體或 VRAM 不夠時） |
+| `V4_DEVICE`、`V4_RERANK` | `auto`（預設） | e5 在 GPU 或 CPU；沒有 GPU 時自動用 CPU、不重排，也不下載重排模型 |
+| `OPENAI_BASE_URL`、`OPENAI_MODEL`、`OPENAI_API_KEY` | 任何 OpenAI 相容端點 | Brain Agent 用的模型 |
+| `LLM_TUNNEL_TARGET` | `user@host` 或空白 | 有值時起 nccu-llm-tunnel，用 ssh 轉送遠端主機的 ollama，見 [llm-tunnel/README.md](llm-tunnel/README.md) |
+| `CLOUDFLARE_TUNNEL` | `off`（預設）、`on` | 起 Cloudflare Tunnel，要填 `TUNNEL_TOKEN` |
+| `HF_CACHE_DIR`、`OLLAMA_DIR` | 路徑 | 模型放哪裡；預設在 `state/` 底下 |
+
+## 更新
+
+前後端的 main 有新 commit 時，Dependabot 每個平日會開 PR 把 submodule 指標往前移，CI 跑過以下檢查：
+
+- compose 設定在各種組合下都合法
+- 不能公開的內容掃描
+- shell 測試
+- 後端單元測試
+- 前端 build 與測試
+- 映像建置
+- `data.lock` 與後端 contract 一致
+
+review 後合併，再到部署主機上：
 
 ```bash
-docker exec -i ollama ollama pull <MODEL>
+./deploy.sh update            # 換到 origin/main；也可以指定 commit
+./deploy.sh status            # 目前的 commit、submodule、映像、資料版本、容器
+./deploy.sh rollback          # 回到上一次部署
+./deploy.sh prune             # 只留目前與上一版的映像
 ```
 
-> Replace `<MODEL>` with the value you set in `CourseLangChain/.env`.
+`update` 的步驟：
+1. 先記下目前的 commit、映像標籤、compose 設定、`.env` 與資料版本。
+2. 換到新的 commit。
+3. 用新版本自己的 `deploy.sh` 執行 init、build、models、data、啟動與 smoke。所以 deploy.sh 本身的修改，在同一次更新就生效。
+4. 只建還沒有的映像，只重建有變的容器。smoke 預設不呼叫 LLM；要實際問一題用 `./deploy.sh smoke --full`。
 
----
+任何一步失敗都會自動回到上一版：用記下的 `.env`、commit 與映像，不重新 build；如果這次換了資料成品，也會把資料庫切回去並確認版本。過程記在 `state/deploy.log`（權限 600）。
 
-## 🎨 4. Build Frontend
+deploy.sh 每次啟動容器前會檢查兩件事，詳見 [OPERATIONS.md](OPERATIONS.md) 的「安全檢查」：
+- 同名的 compose 專案是不是別的目錄在跑。
+- 資料庫容器會不會被重建。
+
+換資料成品或模型版本也是改檔案、開 PR：成品改 `data.lock`，模型改 `models.lock`，合併後一樣 `./deploy.sh update`。
+
+## 錯誤通知信（Gmail）
+
+錯誤記錄（下一個 PR 會加入 GlitchTip 與 monitoring profile）上線後，GlitchTip 會用 Gmail 寄通知。應用程式密碼由使用者自己產生、自己填：
+
+1. Google 帳戶開啟兩步驟驗證。
+2. 在 Google 帳戶的安全性頁面新增一組應用程式密碼，名稱填 nccu-glitchtip，複製 16 碼。
+3. 在部署主機上用編輯器打開 `.env`（不要用 `echo ... >> .env`，會留在 shell history），填：
+   - `GLITCHTIP_EMAIL_URL=smtp+tls://<Gmail 帳號，@ 寫成 %40>:<16 碼，不含空白>@smtp.gmail.com:587`
+   - `GLITCHTIP_FROM_EMAIL=<Gmail 帳號>`
+   - `ALERT_EMAIL_TO=<收件地址>`
+4. 確認 `.env` 權限是 600。
+
+收件地址與帳號只放在部署主機的 `.env`，不要寫進這個 repo、文件、issue 或 log。
+
+## 開發這個 repo
 
 ```bash
-cd CourseLangChain-frontend
-docker compose up --build
+bash tests/test_lib.sh                      # deploy.sh 共用函式的單元測試
+HOST_DENYLIST="..." bash scripts/check-public.sh             # push 前必跑
+HOST_DENYLIST="..." bash scripts/check-public.sh --history
 ```
 
----
+這個 repo 是公開的。`check-public.sh` 擋公開 IP、信箱、金鑰與主機金鑰指紋；`HOST_DENYLIST` 是額外不能出現的字串（主機位址、帳號等），一行一個，只放在自己的 shell 與 GitHub 的 secret，不寫進任何檔案。
 
-## 🧠 5. Build and Start Backend
-
-Go back to the repository root:
-
-```bash
-cd ..
-docker compose up -d --build
-```
-
----
-
-## 📜 6. View Logs
-
-To monitor services:
-
-```bash
-docker compose logs -f
-```
-
----
-
-## ✅ You're Ready!
-
-* Frontend and backend should now be running
-* Ollama model is loaded and ready
-* Logs are available for debugging
-
----
-
-If you run into issues, double-check:
-
-* Docker is running
-* Ports are available
-* `.env` configuration is correct
+| 路徑 | 內容 |
+|---|---|
+| `deploy.sh`、`scripts/` | 部署入口與各步驟 |
+| `compose.yml`、`compose.gpu.yml` | 服務定義；GPU override |
+| `.env.example` | 所有設定與說明 |
+| `models.lock`、`data.lock` | 模型版本、資料成品版本 |
+| `gateway/nginx.conf` | 掛進 nccu-web：`/api/` 轉 nccu-app，SSE 不緩衝 |
+| `llm-tunnel/` | ssh 轉送的映像與說明 |
+| `state/` | 不進 git：線上 contract、資料暫存、部署紀錄、預設的模型目錄 |

@@ -174,7 +174,6 @@ state_subdir() {
 # ── flags ───────────────────────────────────────────────────────────────
 
 gpu_setting()     { local v; v="$(env_get NCCU_GPU)"; echo "${v:-auto}"; }
-planner_setting() { local v; v="$(env_get PLANNER)"; echo "${v:-on}"; }
 monitoring_setting() { local v; v="$(env_get MONITORING)"; echo "${v:-off}"; }
 cloudflare_on()   { [[ "$(env_get CLOUDFLARE_TUNNEL)" == "on" ]]; }
 tunnel_target()   { env_get LLM_TUNNEL_TARGET; }
@@ -189,6 +188,7 @@ removed_setting_hint() {
     V4_DEVICE|V4_RERANK|V4_CPU_FALLBACK|V4_FALLBACK_AFTER|V4_FALLBACK_COOLDOWN)
       echo "renamed to SEARCH_${1#V4_}" ;;
     SEARCH_BACKEND) echo "removed: course_search is the only search; roll back with ./deploy.sh rollback" ;;
+    PLANNER) echo "removed: the planner is always on, at PLANNER_BASE_URL; there is no switch" ;;
     RRF_K|RRF_CANDIDATES) echo "removed: only the old search used it" ;;
     V4_*) echo "removed (no new name)" ;;
     *) return 1 ;;
@@ -238,11 +238,9 @@ use_gpu() {
   esac
 }
 
-# compose_profiles PLANNER(on|off) TUNNEL_TARGET CLOUDFLARE(on|off) [MONITORING(on|off)]
-# -> comma list.
+# compose_profiles TUNNEL_TARGET CLOUDFLARE(on|off) [MONITORING(on|off)] -> comma list.
 compose_profiles() {
-  local planner="$1" target="$2" cloudflare="$3" monitoring="${4:-off}" p=()
-  if [[ "$planner" == "on" ]]; then p+=(planner); fi
+  local target="$1" cloudflare="$2" monitoring="${3:-off}" p=()
   if [[ -n "$target" ]]; then p+=(llm-tunnel); fi
   if [[ "$cloudflare" == "on" ]]; then p+=(cloudflare); fi
   if [[ "$monitoring" == "on" ]]; then p+=(monitoring); fi
@@ -250,12 +248,11 @@ compose_profiles() {
   echo "${p[*]}"
 }
 
-# model_needed KIND RERANK(0|1) PLANNER ROW_NEED: should a models.lock row be fetched?
-# ROW_NEED "rerank" = only when the reranker runs; ollama rows only with the planner.
+# model_needed KIND RERANK(0|1) ROW_NEED: should a models.lock row be fetched?
+# ROW_NEED "rerank" = only when the reranker runs.
 model_needed() {
-  local kind="$1" rerank="$2" planner="$3" need="$4"
-  if [[ "$need" == "rerank" && "$rerank" != 1 ]]; then return 1; fi
-  if [[ "$kind" == "ollama" && "$planner" != "on" ]]; then return 1; fi
+  local need="$3"
+  if [[ "$need" == "rerank" && "$2" != 1 ]]; then return 1; fi
   return 0
 }
 

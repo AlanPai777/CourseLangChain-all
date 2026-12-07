@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # ./deploy.sh smoke [--full]: check the running service.
 #   default: no LLM call. Health and backend, terms, one course card, the Brain Agent
-#            endpoint answers /models, and (v4) nccu-ollama answers.
+#            endpoint and the planner endpoint answer /models.
 #            The app can write its log file; with MONITORING=on, GlitchTip answers and the
 #            app reaches the host in SENTRY_DSN (no event is sent). The GlitchTip checks only
 #            warn: monitoring being down must not fail (or roll back) a deploy of the app.
@@ -65,9 +65,12 @@ with urllib.request.urlopen(req, timeout=15) as r:
 }
 _planner() {
   in_app '
-import urllib.request
-with urllib.request.urlopen("http://nccu-ollama:11434/api/version", timeout=10) as r:
-    assert r.status == 200
+import os, urllib.request
+base = os.environ["PLANNER_BASE_URL"].rstrip("/")
+key = os.environ.get("PLANNER_API_KEY") or ""
+req = urllib.request.Request(base + "/models", headers={"Authorization": "Bearer " + key} if key else {})
+with urllib.request.urlopen(req, timeout=15) as r:
+    assert r.status == 200, r.status
 ' >/dev/null 2>&1
 }
 _app_log_file() {
@@ -114,9 +117,7 @@ cmd_smoke() {
   check "/api/terms current=$(lock_get "$ROOT/data.lock" TERM)" _terms_current || return 1
   check "/api/courses/<SMOKE_COURSE_ID>" _course_card || return 1
   check "Brain Agent endpoint /models" _llm_endpoint || return 1
-  if [[ "$(planner_setting)" == on ]]; then
-    check "nccu-ollama /api/version" _planner || return 1
-  fi
+  check "planner endpoint /models (PLANNER_BASE_URL)" _planner || return 1
   check "app log file state/logs/app/app.jsonl writable" _app_log_file || return 1
   if [[ "$(monitoring_setting)" == on ]]; then
     check_soft "nccu-glitchtip answers" _glitchtip

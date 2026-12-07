@@ -9,7 +9,6 @@
 | nccu-postgres | 127.0.0.1:15440 | ParadeDB（釘 digest，成品的 bm25 索引只能還原到同版 pg_search），volume nccu_pgdata |
 | nccu-app | 127.0.0.1:18010 | FastAPI，以部署帳號的 uid（`HOST_UID`）執行；映像裡的檔案屬 uid 10001 |
 | nccu-web | 127.0.0.1:18090 | nginx + 前端；使用者從這裡進 |
-| nccu-ollama | 無 | v4 的規劃器（gemma4:e4b），profile planner |
 | nccu-llm-tunnel | 127.0.0.1:11435 | ssh 轉送遠端 ollama，profile llm-tunnel |
 | nccu-tunnel | 無 | Cloudflare Tunnel，profile cloudflare |
 | nccu-mini-tunnel | 無 | 反向 ssh tunnel 到另一台機器上的 HTTPS 反向代理，`compose.mini-tunnel.yml`（選用，host 網路），見下面「對外入口（反向 ssh tunnel）」 |
@@ -40,23 +39,25 @@ docker logs nccu-llm-tunnel              # 認證失敗、主機金鑰不符
 
 程式在後端的 course_search：規劃器與規則把句子拆成條件，硬條件過濾後用 e5 向量排序，GPU 上再用 Qwen3-Reranker 重排前 20 名。只有這一種檢索；舊的 bge 檢索（`SEARCH_BACKEND=legacy`）已經移除。
 
-- 規劃器是 nccu-ollama 的 gemma4:e4b（`PLANNER_*`）。`OLLAMA_KEEP_ALIVE=5m`：閒置 5 分鐘卸載，下一題重載約 3 秒。設了 `PLANNER_FALLBACK_MODEL` 時，`PLANNER_*` 指主要端點，nccu-ollama 改當備援，見 `.env.example` 的規劃器備援一段。
-- e5 與重排在 nccu-app。`SEARCH_DEVICE=auto`：app 啟動時 VRAM 少於 4 GB 就改用 CPU、不重排，直到 app 重啟。
-- VRAM（16 GB 的卡實測）：e4b 約 4.8 GB、e5 加重排約 2.2–2.8 GB，峰值合計約 8 GB。和主機上其他程式共用 GPU 時，彼此不知道對方用量。
-- 規劃器失敗時，nccu-ollama 停掉就改用原句與規則搜尋；卡住不回則等逾時後同樣降級。GPU 出錯時同一個請求改由 CPU 上的同一套檢索回答（`SEARCH_CPU_FALLBACK`）；兩層都失敗才回 ERROR 給 Brain Agent。
+- 規劃器是外部的 OpenAI 相容端點：`.env` 的 `PLANNER_BASE_URL`、`PLANNER_MODEL`（位址只寫在部署主機的 `.env`）。這個 repo 不起規劃器容器，也不管它的模型。
+- **規劃器是必要的依賴，沒有備援，也沒有關掉的開關。** 端點連不上、一次呼叫超過 `PLANNER_TIMEOUT` 秒，或同時送出的請求已滿（`PLANNER_MAX_CONCURRENT`）且排隊超過 `PLANNER_QUEUE_WAIT` 秒，那一題的檢索就回忙碌錯誤（後端的 planner_busy、planner_unavailable），不會改用原句與規則搜尋。規劃器的主機掛掉期間，查課都會失敗；排課表、課程卡片、Moodle 這些不經檢索的功能不受影響。
+- e5 與重排在 nccu-app。`SEARCH_DEVICE=auto`：app 啟動時 VRAM 少於 4 GB 就改用 CPU、不重排，直到 app 重啟。e5 加重排約 2.2–2.8 GB VRAM（16 GB 的卡實測）。和主機上其他程式共用 GPU 時，彼此不知道對方用量。
+- GPU 出錯時同一個請求改由 CPU 上的同一套檢索回答（`SEARCH_CPU_FALLBACK`）；兩層都失敗才回 ERROR 給 Brain Agent。
+- `./deploy.sh smoke` 從 nccu-app 容器裡打 `PLANNER_BASE_URL` 的 `/models`；打不到就算失敗（`update` 會自動回滾）。nccu-app 在 `nccu_default` 網路（一般 bridge，可以連外）。
 
 ```bash
-docker exec nccu-ollama ollama ps       # e4b 有沒有載入
+./deploy.sh smoke                                   # 「planner endpoint /models」那一項
+docker compose logs --tail 200 nccu-app | grep -i planner
 nvidia-smi
 ```
 
-規劃器可以關掉：`.env` 設 `PLANNER=off`，`./deploy.sh init` 後 `./deploy.sh up`。檢索改用原句與規則搜尋，品質較差，但不需要 nccu-ollama 的記憶體與 VRAM。和線上服務共用 GPU 的測試環境請同時設 `SEARCH_DEVICE=cpu`，避免多載一份模型把線上擠到 OOM。已經在跑的 nccu-ollama 不會自己停，要另外 `docker compose --profile planner rm -sf nccu-ollama`（見「安全檢查」的 profile 說明）。
+和線上服務共用 GPU 的測試環境請設 `SEARCH_DEVICE=cpu`，避免多載一份模型把線上擠到 OOM。
 
 ### 檢索出問題時
 
-沒有可以切換的舊檢索，處理方式依問題而定：
+沒有可以切換的舊檢索，也沒有規劃器的開關，處理方式依問題而定：
 
-- 規劃器壞掉或拖慢：`PLANNER=off`（見上）。
+- 規劃器的主機掛掉或很慢：查課會回忙碌錯誤，這一邊沒有可以切換的設定，要讓規劃器的主機恢復。期間其他功能照常。
 - GPU 出錯：app 會自動改用 CPU；要整個改用 CPU，設 `SEARCH_DEVICE=cpu`，`./deploy.sh init` 後 `./deploy.sh up`。
 - 檢索程式本身的問題：`./deploy.sh rollback` 回到上一次部署的版本（映像、`.env`，以及那次換過的資料）。限制：
   - 只能退一步：`state/last_good` 只記上一次部署，資料庫的上一版也只留 `academic_prev` 一份。退兩步以上要 `./deploy.sh update <舊的 -all commit>`，前提是那一版的資料成品還在 `DATA_SOURCE`。
@@ -65,15 +66,24 @@ nvidia-smi
 
 ### 舊的設定名稱
 
-2026/12 起檢索設定改名（後端 PR #34）。`.env` 裡還有舊名稱時，`./deploy.sh init` 會停下並列出要改成什麼，不會自動改；後端遇到舊名稱也會拒絕啟動。
+2026/12 起檢索設定改名（後端 PR #34），規劃器改成外部端點、拿掉開關。`.env` 裡還有舊名稱時，`./deploy.sh init` 會停下並列出要改成什麼，不會自動改；後端遇到 `V4_*`、`SEARCH_BACKEND` 也會拒絕啟動。
 
 | 舊 | 新 |
 |---|---|
 | `V4_PLANNER_MODEL`、`V4_PLANNER_BASE_URL`、`V4_PLANNER_API_KEY`、`V4_PLANNER_EXTRA`、`V4_PLANNER_TIMEOUT` | `PLANNER_MODEL` 等，拿掉 `V4_` |
 | `V4_DEVICE`、`V4_RERANK`、`V4_CPU_FALLBACK`、`V4_FALLBACK_AFTER`、`V4_FALLBACK_COOLDOWN` | `SEARCH_DEVICE` 等，`V4_` 換成 `SEARCH_` |
-| `SEARCH_BACKEND`、`RRF_K`、`RRF_CANDIDATES` | 刪掉這幾行 |
+| `SEARCH_BACKEND`、`PLANNER`、`RRF_K`、`RRF_CANDIDATES` | 刪掉這幾行 |
 
-升級到這一版之前先改好 `.env`：舊版的 compose 有預設值，少了 `SEARCH_BACKEND` 與 `V4_*` 照樣能跑，所以先改 `.env` 再 `./deploy.sh update` 不會影響正在跑的版本。`./deploy.sh rollback` 會把 `.env` 換回部署當時的那份。
+`PLANNER_BASE_URL`、`PLANNER_MODEL` 是必填，空白時 init 會停下。
+
+### 升級到沒有 nccu-ollama 的版本
+
+1. 先改 `.env`：照上表改名或刪掉舊名稱，填 `PLANNER_BASE_URL`、`PLANNER_MODEL`（需要時加 `PLANNER_API_KEY`、`PLANNER_EXTRA`）。**`OLLAMA_DIR` 這一行先留著**：回滾到舊版時，舊的 compose 把它當必填，少了它舊版起不來。舊版的 compose 對新名稱視而不見、對舊名稱有預設值，所以先改 `.env` 不影響正在跑的版本。
+2. `./deploy.sh update`。新版的 compose 沒有 nccu-ollama，`up --remove-orphans` 會把 nccu-ollama 容器移除。`OLLAMA_DIR` 裡的模型檔與 ollama 映像不會被刪：`./deploy.sh prune` 只清這個專案的 app、web、svc-tunnel 映像。
+3. 回滾（`./deploy.sh rollback`，或 update 失敗時自動回滾）：checkout 舊版、換回部署當時的 `.env`，`up` 時舊的 compose 會照它的 planner profile 重新建 nccu-ollama。回滾不會跑 `./deploy.sh models`，所以：
+   - e4b 要還在 `OLLAMA_DIR`。不在的話 nccu-ollama 起得來，但規劃器每題都失敗，舊版會改用原句與規則搜尋（舊版的行為）；要補，回滾後跑一次 `./deploy.sh models`。
+   - ollama 映像（compose 釘了 digest）不在時，`up` 會重新下載，主機要能連外。
+4. 新版穩定、確定不會再回滾到有 nccu-ollama 的版本之後，才手動清掉：`.env` 的 `OLLAMA_DIR` 行、`OLLAMA_DIR` 指的目錄（e4b 約 6.6 GB）、`docker image rm` 舊的 ollama 映像。
 
 ## 資料成品
 
@@ -88,7 +98,7 @@ ops.deploy 先把新版匯入 `academic_next`、檢查、再改名切換，舊�
 
 ## 模型
 
-`models.lock` 記每個模型的版本。HuggingFace 模型下載到 `HF_CACHE_DIR`，app 以離線模式載入，並以 `refs/main` 指向的版本為準，所以 `./deploy.sh models` 下載後會把 `refs/main` 指到 lock 的 revision。規劃器模型拉到 `OLLAMA_DIR`；ollama 的 tag 可能被重新發布，ID 和 lock 不符時 deploy.sh 會停下，確認後再改 lock。
+`models.lock` 記每個模型的版本。HuggingFace 模型下載到 `HF_CACHE_DIR`，app 以離線模式載入，並以 `refs/main` 指向的版本為準，所以 `./deploy.sh models` 下載後會把 `refs/main` 指到 lock 的 revision。規劃器是外部端點，不在 `models.lock` 裡。
 
 ## 磁碟
 
@@ -120,7 +130,6 @@ profile 關掉時，容器不會自己停。update 與 up 的 `--remove-orphans`
 
 | 關掉 | 再執行 |
 |---|---|
-| `PLANNER=off` | `docker compose --profile planner rm -sf nccu-ollama` |
 | `LLM_TUNNEL_TARGET` 清空 | `docker compose --profile llm-tunnel rm -sf nccu-llm-tunnel` |
 | `CLOUDFLARE_TUNNEL=off` | `docker compose --profile cloudflare rm -sf nccu-tunnel` |
 | `MONITORING=off` | `docker compose --profile monitoring rm -sf nccu-glitchtip nccu-glitchtip-db` |
@@ -226,7 +235,7 @@ smoke 對 GlitchTip 的兩項（GlitchTip 有回應、app 連得到 SENTRY_DSN �
 | `./deploy.sh update` 失敗 | 已自動回滾；原因在 `state/deploy.log` 最後一段 |
 | 聊天回系統錯誤 | `docker compose logs --tail 200 nccu-app`；`./deploy.sh smoke` 看是哪一項 |
 | app 起不來 | contract 與資料庫不符會拒絕啟動：`docker compose run --rm nccu-ops status`，必要時 `./deploy.sh data` |
-| 規劃器很慢 | `nvidia-smi` 看 GPU 是否被別的程式佔滿；`docker exec nccu-ollama ollama ps` |
+| 查課回忙碌錯誤 | 規劃器端點（`PLANNER_BASE_URL`）：`./deploy.sh smoke` 的「planner endpoint /models」；app log 裡 planner 的錯誤 |
 | `deploy.sh` 說另一個在跑 | 確認沒有在跑之後刪掉 `state/.lock` |
 | smoke 說 app 的 log 檔不能寫 | `docker compose exec nccu-app id` 要是部署帳號的 uid；`ls -ld state/logs/app` 要是部署帳號、700；重跑 `./deploy.sh init` |
 | 收不到通知信 | `docker compose logs --tail 100 nccu-glitchtip`；`GLITCHTIP_EMAIL_URL` 空白時信只印在這裡 |

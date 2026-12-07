@@ -129,7 +129,7 @@ section "takeover is recorded only after the whole up or update succeeded"
 export ADOPTED_FILE="$STATE_DIR/adopted_containers"
 printf 'COMPOSE_PROJECT_NAME=nccu-test\n' > "$ENV_FILE"
 rm -f "$ADOPTED_FILE" "$UP_LOG"
-r="$(FAKE_WORKDIRS="/srv/old" FAKE_PG_HASH=aaa FAKE_WANT_HASH=aaa TAKEOVER=1 run compose_up nccu-ollama)"
+r="$(FAKE_WORKDIRS="/srv/old" FAKE_PG_HASH=aaa FAKE_WANT_HASH=aaa TAKEOVER=1 run compose_up nccu-web)"
 eq "$(rc_of "$r")" 0 "one compose up inside --takeover (models, data) succeeds"
 eq "$(recorded)" none "but records nothing: the old app and web are still running"
 r="$(FAKE_WORKDIRS="/srv/old" FAKE_PG_HASH=aaa FAKE_WANT_HASH=aaa FAKE_UP_FAIL=1 run takeover_cmd cmd_up)"
@@ -172,7 +172,7 @@ r="$(COMPOSE_PROJECT_NAME=nccu run check_shell_env)"
 eq "$(rc_of "$r")" 1 "exported project name that differs from .env: refused"
 r="$(COMPOSE_PROJECT_NAME=nccu-test run check_shell_env)"
 eq "$(rc_of "$r")" 0 "exported and equal: fine"
-r="$(COMPOSE_PROFILES=planner run check_shell_env)"
+r="$(COMPOSE_PROFILES=llm-tunnel run check_shell_env)"
 eq "$(rc_of "$r")" 1 "exported profiles that differ: refused"
 rm -f "$UP_LOG"
 r="$(COMPOSE_PROJECT_NAME=nccu run compose up -d)"
@@ -202,7 +202,7 @@ eq "$(cat "$RM_LOG" 2>/dev/null)" "rm nccu-test-app:1111111-cpu-000000" "removes
 section "directories the app container reads are readable under umask 077"
 (
   umask 077
-  printf 'HF_CACHE_DIR=./state/hf\nOLLAMA_DIR=./state/ollama\n' > "$ENV_FILE"
+  printf 'HF_CACHE_DIR=./state/hf\n' > "$ENV_FILE"
   mkdir -p "$ROOT/state"; rm -rf "$ROOT/state/contract" "$ROOT/state/hf"
   make_dirs
 )
@@ -215,7 +215,7 @@ eq "$(mode "$ROOT/state/releases")" 700 "release copies owner only"
 section "state/logs/app: the app writes there as the deploy account, nobody else gets in"
 (
   umask 022
-  printf 'HF_CACHE_DIR=./state/hf\nOLLAMA_DIR=./state/ollama\n' > "$ENV_FILE"
+  printf 'HF_CACHE_DIR=./state/hf\n' > "$ENV_FILE"
   rm -rf "$ROOT/state/logs"
   make_dirs
 )
@@ -270,7 +270,7 @@ eq "$(manifest_sha "$TMP/manifest.json" missing.bin)" "" "unknown file: empty"
 section "env_problems: project name and the retired CONTAINER_PREFIX"
 mkdir -p "$ROOT/CourseLangChain" "$ROOT/CourseLangChain-frontend"
 touch "$ROOT/CourseLangChain/Dockerfile" "$ROOT/CourseLangChain-frontend/Dockerfile"
-base='OPENAI_BASE_URL=x\nOPENAI_MODEL=y\nDATA_SOURCE=/d\nHF_CACHE_DIR=/h\nOLLAMA_DIR=/o\n'
+base='OPENAI_BASE_URL=x\nOPENAI_MODEL=y\nPLANNER_BASE_URL=p\nPLANNER_MODEL=q\nDATA_SOURCE=/d\nHF_CACHE_DIR=/h\n'
 printf "${base}COMPOSE_PROJECT_NAME=nccu-test\n" > "$ENV_FILE"
 eq "$(env_problems)" "" "valid settings: no problems"
 printf "${base}COMPOSE_PROJECT_NAME=nccu-test\nCONTAINER_PREFIX=nccu\n" > "$ENV_FILE"
@@ -361,10 +361,16 @@ eq "$(grep -c '^HOST_UID' <<<"$probs")" 1 "HOST_UID not a number"
 eq "$(grep -c '^PG_PORT\|^HOST_GID' <<<"$probs")" 0 "valid values pass"
 
 section "env_problems lists settings removed with the old search"
-printf "${base}COMPOSE_PROJECT_NAME=nccu-test\nSEARCH_BACKEND=v4\nV4_DEVICE=cpu\nV4_PLANNER_MODEL=gemma4:e4b\n" > "$ENV_FILE"
+printf "${base}COMPOSE_PROJECT_NAME=nccu-test\nSEARCH_BACKEND=v4\nV4_DEVICE=cpu\nV4_PLANNER_MODEL=gemma4:e4b\nPLANNER=on\n" > "$ENV_FILE"
 probs="$(env_problems)"
-eq "$(grep -c 'is no longer used' <<<"$probs")" 3 "three old names reported (init stops on any problem)"
+eq "$(grep -c 'is no longer used' <<<"$probs")" 4 "four old names reported (init stops on any problem)"
+eq "$(grep -c '^PLANNER is no longer used (removed: the planner is always on' <<<"$probs")" 1 "PLANNER switch removed"
 eq "$(grep -c '^V4_DEVICE is no longer used (renamed to SEARCH_DEVICE)' <<<"$probs")" 1 "names the new setting"
+
+section "env_problems: the planner endpoint is required"
+printf "OPENAI_BASE_URL=x\nOPENAI_MODEL=y\nDATA_SOURCE=/d\nHF_CACHE_DIR=/h\nCOMPOSE_PROJECT_NAME=nccu-test\nPLANNER_BASE_URL=\n" > "$ENV_FILE"
+probs="$(env_problems)"
+eq "$(grep -c '^PLANNER_BASE_URL is empty' <<<"$probs")|$(grep -c '^PLANNER_MODEL is empty' <<<"$probs")" "1|1" "empty endpoint and model reported"
 
 section "takeover record survives deleting the old directory (label through a symlink)"
 mkdir -p "$TMP/disk/old"; ln -s "$TMP/disk" "$TMP/ws"

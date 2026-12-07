@@ -60,40 +60,18 @@ hf_ensure() {
   fi
 }
 
-ollama_id() {
-  compose exec -T nccu-ollama ollama list 2>/dev/null | awk -v n="$1" '$1 == n { print $2 }' || true
-}
-
-ollama_ensure() {
-  local name="$1" want="$2" have
-  compose_up nccu-ollama >/dev/null || die "could not start nccu-ollama"
-  for _ in $(seq 1 30); do
-    if compose exec -T nccu-ollama ollama list >/dev/null 2>&1; then break; fi
-    sleep 2
-  done
-  have="$(ollama_id "$name")"
-  if [[ -z "$have" ]]; then
-    log "ollama $name pulling"
-    compose exec -T nccu-ollama ollama pull "$name" || die "ollama pull $name failed"
-    have="$(ollama_id "$name")"
-  fi
-  [[ "$have" == "$want" ]] || die "ollama $name has id $have, models.lock wants $want (the tag was republished?); update models.lock deliberately"
-  log "ollama $name id $have"
-}
-
 cmd_models() {
   image_exists "$(image_ref app)" || die "app image not built yet; run ./deploy.sh build"
-  local rerank planner kind name rev need
-  rerank="$(reranks)"; planner="$(planner_setting)"
+  local rerank kind name rev need
+  rerank="$(reranks)"
   while read -r kind name rev need; do
     if [[ "$need" == "-" ]]; then need=""; fi
-    if ! model_needed "$kind" "$rerank" "$planner" "$need"; then
-      log "$kind $name not needed (rerank=$rerank planner=$planner)"
+    if ! model_needed "$kind" "$rerank" "$need"; then
+      log "$kind $name not needed (rerank=$rerank)"
       continue
     fi
     case "$kind" in
       hf) hf_ensure "$name" "$rev" ;;
-      ollama) ollama_ensure "$name" "$rev" ;;
       *) die "models.lock: unknown kind $kind" ;;
     esac
   done < <(lock_rows)

@@ -58,7 +58,7 @@ jobs:
       - name: fake .env and tunnel files
         run: |
           cp .env.example .env
-          sed -i 's|^OPENAI_BASE_URL=.*|OPENAI_BASE_URL=http://nccu-llm.internal:11435/v1|; s|^OPENAI_MODEL=.*|OPENAI_MODEL=test|; s|^DATA_SOURCE=.*|DATA_SOURCE=./state/releases-src|' .env
+          sed -i 's|^OPENAI_BASE_URL=.*|OPENAI_BASE_URL=http://nccu-llm.internal:11435/v1|; s|^OPENAI_MODEL=.*|OPENAI_MODEL=test|; s|^PLANNER_BASE_URL=.*|PLANNER_BASE_URL=http://planner.example:18080/v1|; s|^PLANNER_MODEL=.*|PLANNER_MODEL=test|; s|^DATA_SOURCE=.*|DATA_SOURCE=./state/releases-src|' .env
           touch llm-tunnel/svc_ed25519 llm-tunnel/known_hosts
       - name: render every combination
         run: |
@@ -67,15 +67,14 @@ jobs:
           pg_hash=""
           set_env() { sed -i "s|^$1=.*|$1=$2|" .env; }
           for gpu in on off; do
-            for planner in on off; do
               for tunnel in "" "user@llm-host.example"; do
                 for monitoring in off on; do
-                  set_env NCCU_GPU "$gpu"; set_env PLANNER "$planner"
+                  set_env NCCU_GPU "$gpu"
                   set_env LLM_TUNNEL_TARGET "$tunnel"; set_env MONITORING "$monitoring"
                   ./deploy.sh init >/dev/null
                   docker compose config -q
                   services="$(docker compose config --services | sort | tr '\n' ' ')"
-                  echo "gpu=$gpu planner=$planner tunnel=${tunnel:+on} monitoring=$monitoring: $services"
+                  echo "gpu=$gpu tunnel=${tunnel:+on} monitoring=$monitoring: $services"
                   h="$(docker compose config --hash nccu-postgres | awk '{print $2}')"
                   [ -z "$pg_hash" ] && pg_hash="$h"
                   [ "$h" = "$pg_hash" ] || { echo "nccu-postgres hash changed in this combination"; exit 1; }
@@ -102,7 +101,6 @@ jobs:
                   fi
                 done
               done
-            done
           done
       - name: render with compose.mini-tunnel.yml
         run: |

@@ -57,9 +57,9 @@ scp -r <部署主機>:<放成品的資料夾>/115-1_20261130-1131 /data/nccu-rel
 | 變數 | 值 | 效果 |
 |---|---|---|
 | `NCCU_GPU` | `auto`（預設）、`on`、`off` | `on` 時疊上 `compose.gpu.yml`：app 用 CUDA 版 torch，app 與規劃器使用 GPU。`auto` 依 `nvidia-smi` 與 docker 的 nvidia runtime 判斷 |
-| `SEARCH_BACKEND` | `v4`（預設） | v5 檢索（設定名稱沿用 v4）：規劃器、e5 與重排。`legacy` 是舊的 bge 檢索，只當手動回滾開關 |
-| `PLANNER` | `on`（預設）、`off` | on 起 nccu-ollama 跑規劃器；off 不起，v5 改用原句與規則搜尋（記憶體或 VRAM 不夠時） |
-| `V4_DEVICE`、`V4_RERANK` | `auto`（預設） | e5 在 GPU 或 CPU；沒有 GPU 時自動用 CPU、不重排，也不下載重排模型 |
+| `PLANNER` | `on`（預設）、`off` | on 起 nccu-ollama 跑規劃器；off 不起，檢索改用原句與規則搜尋（記憶體或 VRAM 不夠時） |
+| `PLANNER_*` | 見 `.env.example` | 規劃器的模型、端點、逾時；設了 `PLANNER_FALLBACK_MODEL` 時有備援 |
+| `SEARCH_DEVICE`、`SEARCH_RERANK` | `auto`（預設） | e5 在 GPU 或 CPU；沒有 GPU 時自動用 CPU、不重排，也不下載重排模型 |
 | `OPENAI_BASE_URL`、`OPENAI_MODEL`、`OPENAI_API_KEY` | 任何 OpenAI 相容端點 | Brain Agent 用的模型 |
 | `LLM_TUNNEL_TARGET` | `user@host` 或空白 | 有值時起 nccu-llm-tunnel，用 ssh 轉送遠端主機的 ollama，見 [llm-tunnel/README.md](llm-tunnel/README.md) |
 | `CLOUDFLARE_TUNNEL` | `off`（預設）、`on` | 起 Cloudflare Tunnel，要填 `TUNNEL_TOKEN` |

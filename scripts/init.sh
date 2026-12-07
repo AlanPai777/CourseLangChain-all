@@ -129,22 +129,23 @@ unreadable_source() {
 
 # Print one line per problem; empty output means the settings are usable.
 env_problems() {
-  local backend gpu target project
-  backend="$(search_backend)"; gpu="$(gpu_setting)"; target="$(tunnel_target)"; project="$(project_name)"
+  local gpu target project
+  gpu="$(gpu_setting)"; target="$(tunnel_target)"; project="$(project_name)"
+  removed_settings
   valid_project_name "$project" ||
     echo "COMPOSE_PROJECT_NAME must be lowercase letters, digits, - or _ (got '$project')"
   if [[ -n "$(env_get CONTAINER_PREFIX)" && "$(env_get CONTAINER_PREFIX)" != "$project" ]]; then
     echo "CONTAINER_PREFIX is no longer used and differs from COMPOSE_PROJECT_NAME; remove it (container names come from COMPOSE_PROJECT_NAME)"
   fi
   case "$gpu" in auto|on|off) ;; *) echo "NCCU_GPU must be auto, on or off" ;; esac
-  case "$backend" in v4|legacy) ;; *) echo "SEARCH_BACKEND must be v4 (v5 search) or legacy (manual rollback only)" ;; esac
   case "$(planner_setting)" in on|off) ;; *) echo "PLANNER must be on or off" ;; esac
   case "$(monitoring_setting)" in on|off) ;; *) echo "MONITORING must be on or off" ;; esac
   # nccu-app and nccu-ops run as HOST_UID:HOST_GID; never as root
   if [[ "$(env_get HOST_UID)" == 0 || "$(env_get HOST_GID)" == 0 ]]; then
     echo "HOST_UID and HOST_GID must not be 0: the app and nccu-ops containers run as them (run init as the deploy account, not root)"
   fi
-  case "$(env_get V4_RERANK)" in ""|auto|on|off) ;; *) echo "V4_RERANK must be auto, on or off" ;; esac
+  case "$(env_get SEARCH_DEVICE)" in ""|auto|cuda|cpu) ;; *) echo "SEARCH_DEVICE must be auto, cuda or cpu" ;; esac
+  case "$(env_get SEARCH_RERANK)" in ""|auto|on|off) ;; *) echo "SEARCH_RERANK must be auto, on or off" ;; esac
   [[ -n "$(env_get OPENAI_BASE_URL)" ]] || echo "OPENAI_BASE_URL is empty (Brain Agent endpoint)"
   [[ -n "$(env_get OPENAI_MODEL)" ]] || echo "OPENAI_MODEL is empty"
   [[ -n "$(env_get DATA_SOURCE)" ]] || echo "DATA_SOURCE is empty (where the data release is, see README)"
@@ -190,7 +191,7 @@ write_compose_settings() {
   files="$(compose_files)"
   if use_gpu "$(gpu_setting)"; then suffix=gpu; fi
   if cloudflare_on; then cf=on; fi
-  profiles="$(compose_profiles "$(search_backend)" "$(planner_setting)" "$(tunnel_target)" "$cf" "$(monitoring_setting)")"
+  profiles="$(compose_profiles "$(planner_setting)" "$(tunnel_target)" "$cf" "$(monitoring_setting)")"
   write_managed "COMPOSE_FILE=$files" "COMPOSE_PROFILES=$profiles" \
     "APP_TAG=pending" "WEB_TAG=pending" "TUNNEL_TAG=pending"
   local app_hash web_hash

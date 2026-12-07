@@ -1,21 +1,21 @@
 # shellcheck shell=bash
-# ./deploy.sh models: make sure the models in models.lock that SEARCH_BACKEND needs are
+# ./deploy.sh models: make sure the models in models.lock that this .env needs are
 # present at the pinned versions. Downloads only what is missing.
 #
 # HuggingFace: the app loads models by name with HF_HUB_OFFLINE=1, which resolves
 # refs/main. So after fetching the pinned revision we point refs/main at it; that is
 # what makes the pin effective at run time.
 
-# rows from models.lock: "kind name rev backend need"
-lock_rows() { awk '!/^#/ && NF >= 4 { print $1, $2, $3, $4, ($5 == "" ? "-" : $5) }' "$ROOT/models.lock"; }
+# rows from models.lock: "kind name rev need"
+lock_rows() { awk '!/^#/ && NF >= 3 { print $1, $2, $3, ($4 == "" ? "-" : $4) }' "$ROOT/models.lock"; }
 
-# reranks: 1 when the app will run the reranker: V4_RERANK=on, or auto with e5 on the GPU
+# reranks: 1 when the app will run the reranker: SEARCH_RERANK=on, or auto with e5 on the GPU
 # (the backend reranks on cuda only)
 reranks() {
-  case "$(env_get V4_RERANK)" in
+  case "$(env_get SEARCH_RERANK)" in
     on) echo 1 ;;
     off) echo 0 ;;
-    *) if [[ "$(env_get V4_DEVICE)" != cpu ]] && use_gpu "$(gpu_setting)"; then echo 1; else echo 0; fi ;;
+    *) if [[ "$(env_get SEARCH_DEVICE)" != cpu ]] && use_gpu "$(gpu_setting)"; then echo 1; else echo 0; fi ;;
   esac
 }
 
@@ -83,12 +83,12 @@ ollama_ensure() {
 
 cmd_models() {
   image_exists "$(image_ref app)" || die "app image not built yet; run ./deploy.sh build"
-  local backend rerank planner kind name rev row_backend need
-  backend="$(search_backend)"; rerank="$(reranks)"; planner="$(planner_setting)"
-  while read -r kind name rev row_backend need; do
+  local rerank planner kind name rev need
+  rerank="$(reranks)"; planner="$(planner_setting)"
+  while read -r kind name rev need; do
     if [[ "$need" == "-" ]]; then need=""; fi
-    if ! model_needed "$kind" "$backend" "$rerank" "$planner" "$row_backend" "$need"; then
-      if [[ "$row_backend" == "$backend" ]]; then log "$kind $name not needed (rerank=$rerank planner=$planner)"; fi
+    if ! model_needed "$kind" "$rerank" "$planner" "$need"; then
+      log "$kind $name not needed (rerank=$rerank planner=$planner)"
       continue
     fi
     case "$kind" in

@@ -21,7 +21,7 @@
 ./deploy.sh status
 docker compose ps
 docker compose logs -f nccu-app
-curl -s http://127.0.0.1:18090/api/health     # search_backend 與 runtime（device、rerank）
+curl -s http://127.0.0.1:18090/api/health     # runtime（device、rerank）與 fallback（下一個請求走 gpu、cpu 或 unavailable）
 ```
 
 `.env` 末尾的管理區塊設了 `COMPOSE_FILE` 與 `COMPOSE_PROFILES`，所以直接下 `docker compose` 也會用到同一組檔案與 profile。
@@ -36,23 +36,44 @@ docker compose start nccu-llm-tunnel
 docker logs nccu-llm-tunnel              # 認證失敗、主機金鑰不符
 ```
 
-## 檢索（SEARCH_BACKEND）
+## 檢索
 
-v4（程式在後端的 course_search）：規劃器把句子拆成條件，BM25 與 e5 向量檢索、硬條件過濾，再用 Qwen3-Reranker 重排。
+程式在後端的 course_search：規劃器與規則把句子拆成條件，硬條件過濾後用 e5 向量排序，GPU 上再用 Qwen3-Reranker 重排前 20 名。只有這一種檢索；舊的 bge 檢索（`SEARCH_BACKEND=legacy`）已經移除。
 
-- 規劃器是 nccu-ollama 的 gemma4:e4b。`OLLAMA_KEEP_ALIVE=5m`：閒置 5 分鐘卸載，下一題重載約 3 秒。
-- e5 與重排在 nccu-app。`V4_DEVICE=auto`：app 啟動時 VRAM 少於 4 GB 就改用 CPU、不重排，直到 app 重啟。
+- 規劃器是 nccu-ollama 的 gemma4:e4b（`PLANNER_*`）。`OLLAMA_KEEP_ALIVE=5m`：閒置 5 分鐘卸載，下一題重載約 3 秒。設了 `PLANNER_FALLBACK_MODEL` 時，`PLANNER_*` 指主要端點，nccu-ollama 改當備援，見 `.env.example` 的規劃器備援一段。
+- e5 與重排在 nccu-app。`SEARCH_DEVICE=auto`：app 啟動時 VRAM 少於 4 GB 就改用 CPU、不重排，直到 app 重啟。
 - VRAM（16 GB 的卡實測）：e4b 約 4.8 GB、e5 加重排約 2.2–2.8 GB，峰值合計約 8 GB。和主機上其他程式共用 GPU 時，彼此不知道對方用量。
-- 規劃器失敗時，nccu-ollama 停掉就改用原句與規則搜尋；卡住不回則等逾時後同樣降級。其他錯誤（GPU OOM、引擎載入失敗）會回 ERROR 給 Brain Agent，不會自動退回 legacy。
+- 規劃器失敗時，nccu-ollama 停掉就改用原句與規則搜尋；卡住不回則等逾時後同樣降級。GPU 出錯時同一個請求改由 CPU 上的同一套檢索回答（`SEARCH_CPU_FALLBACK`）；兩層都失敗才回 ERROR 給 Brain Agent。
 
 ```bash
 docker exec nccu-ollama ollama ps       # e4b 有沒有載入
 nvidia-smi
 ```
 
-規劃器可以關掉：`.env` 設 `PLANNER=off`，`./deploy.sh init` 後 `./deploy.sh up`。v5 改用原句與規則搜尋，品質較差，但不需要 nccu-ollama 的記憶體與 VRAM。和線上服務共用 GPU 的測試環境請同時設 `V4_DEVICE=cpu`，避免多載一份模型把線上擠到 OOM。已經在跑的 nccu-ollama 不會自己停，要另外 `docker compose --profile planner rm -sf nccu-ollama`（見「安全檢查」的 profile 說明）。
+規劃器可以關掉：`.env` 設 `PLANNER=off`，`./deploy.sh init` 後 `./deploy.sh up`。檢索改用原句與規則搜尋，品質較差，但不需要 nccu-ollama 的記憶體與 VRAM。和線上服務共用 GPU 的測試環境請同時設 `SEARCH_DEVICE=cpu`，避免多載一份模型把線上擠到 OOM。已經在跑的 nccu-ollama 不會自己停，要另外 `docker compose --profile planner rm -sf nccu-ollama`（見「安全檢查」的 profile 說明）。
 
-手動回滾到舊檢索（只在 v5 出問題時用）：`.env` 改 `SEARCH_BACKEND=legacy`，`./deploy.sh init`，再 `./deploy.sh up`（會補下載 bge）。nccu-ollama 不再在 profile 裡，但不會自己停，要另外 `docker compose --profile planner rm -sf nccu-ollama`。問題排除後改回 `v4`。
+### 檢索出問題時
+
+沒有可以切換的舊檢索，處理方式依問題而定：
+
+- 規劃器壞掉或拖慢：`PLANNER=off`（見上）。
+- GPU 出錯：app 會自動改用 CPU；要整個改用 CPU，設 `SEARCH_DEVICE=cpu`，`./deploy.sh init` 後 `./deploy.sh up`。
+- 檢索程式本身的問題：`./deploy.sh rollback` 回到上一次部署的版本（映像、`.env`，以及那次換過的資料）。限制：
+  - 只能退一步：`state/last_good` 只記上一次部署，資料庫的上一版也只留 `academic_prev` 一份。退兩步以上要 `./deploy.sh update <舊的 -all commit>`，前提是那一版的資料成品還在 `DATA_SOURCE`。
+  - 舊映像要還在：映像只在有容器用它時受保護，`prune` 可能清掉；清掉了 rollback 會停下，要先 `./deploy.sh build`。
+  - 退回去會連同一版的其他修正一起退。
+
+### 舊的設定名稱
+
+2026/12 起檢索設定改名（後端 PR #34）。`.env` 裡還有舊名稱時，`./deploy.sh init` 會停下並列出要改成什麼，不會自動改；後端遇到舊名稱也會拒絕啟動。
+
+| 舊 | 新 |
+|---|---|
+| `V4_PLANNER_MODEL`、`V4_PLANNER_BASE_URL`、`V4_PLANNER_API_KEY`、`V4_PLANNER_EXTRA`、`V4_PLANNER_TIMEOUT` | `PLANNER_MODEL` 等，拿掉 `V4_` |
+| `V4_DEVICE`、`V4_RERANK`、`V4_CPU_FALLBACK`、`V4_FALLBACK_AFTER`、`V4_FALLBACK_COOLDOWN` | `SEARCH_DEVICE` 等，`V4_` 換成 `SEARCH_` |
+| `SEARCH_BACKEND`、`RRF_K`、`RRF_CANDIDATES` | 刪掉這幾行 |
+
+升級到這一版之前先改好 `.env`：舊版的 compose 有預設值，少了 `SEARCH_BACKEND` 與 `V4_*` 照樣能跑，所以先改 `.env` 再 `./deploy.sh update` 不會影響正在跑的版本。`./deploy.sh rollback` 會把 `.env` 換回部署當時的那份。
 
 ## 資料成品
 
@@ -99,7 +120,7 @@ profile 關掉時，容器不會自己停。update 與 up 的 `--remove-orphans`
 
 | 關掉 | 再執行 |
 |---|---|
-| `PLANNER=off` 或 `SEARCH_BACKEND=legacy` | `docker compose --profile planner rm -sf nccu-ollama` |
+| `PLANNER=off` | `docker compose --profile planner rm -sf nccu-ollama` |
 | `LLM_TUNNEL_TARGET` 清空 | `docker compose --profile llm-tunnel rm -sf nccu-llm-tunnel` |
 | `CLOUDFLARE_TUNNEL=off` | `docker compose --profile cloudflare rm -sf nccu-tunnel` |
 | `MONITORING=off` | `docker compose --profile monitoring rm -sf nccu-glitchtip nccu-glitchtip-db` |
@@ -130,7 +151,7 @@ Cloudflare Tunnel 要用 `.env` 的 `CLOUDFLARE_TUNNEL=on` 開，不要手動 `d
 
 `SMOKE_HEALTH_TIMEOUT`（預設 300 秒）：smoke 等 `/api/health` 的時間。GPU 版啟動要載入 e5、重排與 CPU 備援。
 
-數值設定（主機埠、`SMOKE_HEALTH_TIMEOUT`、`AGENT_TIMEOUT_SEC`、`AGENT_MAX_STEPS`、`RRF_K`、`RRF_CANDIDATES`、`HOST_UID`、`HOST_GID`）沒寫或留空就用 compose.yml 的預設；有寫就必須是不帶正負號、不以 0 開頭的整數，埠在 1 到 65535 之間。`init` 會列出所有不合格的值，`smoke` 遇到不合格的值會直接失敗並寫出是哪一個鍵，不會等到逾時。
+數值設定（主機埠、`SMOKE_HEALTH_TIMEOUT`、`AGENT_TIMEOUT_SEC`、`AGENT_MAX_STEPS`、`HOST_UID`、`HOST_GID`）沒寫或留空就用 compose.yml 的預設；有寫就必須是不帶正負號、不以 0 開頭的整數，埠在 1 到 65535 之間。`init` 會列出所有不合格的值，`smoke` 遇到不合格的值會直接失敗並寫出是哪一個鍵，不會等到逾時。
 
 ### gateway 的 log
 

@@ -75,14 +75,13 @@ services:
         condition: service_healthy
       nccu-ollama:
         condition: service_started
-        required: false        # SEARCH_BACKEND=legacy 時沒有 planner profile
+        required: false        # PLANNER=off 時沒有 planner profile
     ports:
       - "127.0.0.1:${APP_PORT:-18010}:8000"
     extra_hosts:
       - "host.docker.internal:host-gateway"   # 讓 OPENAI_BASE_URL 能指到主機上的服務
     environment:
       DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@nccu-postgres:5432/academic
-      USE_SQLITE: "false"
       CONTRACT_PATH: /state/contract/contract.yaml
       # Brain Agent：任何 OpenAI 相容端點
       OPENAI_BASE_URL: ${OPENAI_BASE_URL:?OPENAI_BASE_URL 未設定}
@@ -90,21 +89,31 @@ services:
       OPENAI_MODEL: ${OPENAI_MODEL:?OPENAI_MODEL 未設定}
       LANGFUSE_PUBLIC_KEY: ""
       LANGFUSE_SECRET_KEY: ""
-      EMBED_DEVICE: cpu
-      RRF_K: ${RRF_K:-60}
-      RRF_CANDIDATES: ${RRF_CANDIDATES:-50}
-      SEARCH_BACKEND: ${SEARCH_BACKEND:-v4}
-      V4_PLANNER_BASE_URL: ${V4_PLANNER_BASE_URL:-http://nccu-ollama:11434/v1}
-      V4_PLANNER_MODEL: ${V4_PLANNER_MODEL:-gemma4:e4b}
-      V4_PLANNER_API_KEY: ${V4_PLANNER_API_KEY:-ollama-no-auth}
-      V4_DEVICE: ${V4_DEVICE:-auto}
-      V4_RERANK: ${V4_RERANK:-auto}
-      # 韌性（後端 PR #13）：規劃器逾時秒數；GPU 出錯改用 CPU 上的 v5（preload 啟動時就載入 CPU 版 e5，多約 2 GiB RAM）；
-      # 同一層連續 N 次執行環境錯誤後冷卻幾秒。
-      V4_PLANNER_TIMEOUT: ${V4_PLANNER_TIMEOUT:-20}
-      V4_CPU_FALLBACK: ${V4_CPU_FALLBACK:-preload}
-      V4_FALLBACK_AFTER: ${V4_FALLBACK_AFTER:-3}
-      V4_FALLBACK_COOLDOWN: ${V4_FALLBACK_COOLDOWN:-300}
+      # 課程檢索（後端 course_search）。舊名稱 V4_*、SEARCH_BACKEND 後端會拒絕啟動，init 也會擋。
+      PLANNER_BASE_URL: ${PLANNER_BASE_URL:-http://nccu-ollama:11434/v1}
+      PLANNER_MODEL: ${PLANNER_MODEL:-gemma4:e4b}
+      PLANNER_API_KEY: ${PLANNER_API_KEY:-ollama-no-auth}
+      # 規劃器請求多帶的 JSON 物件；空白 = 後端預設 {"reasoning_effort": "none"}
+      PLANNER_EXTRA: ${PLANNER_EXTRA:-}
+      # 規劃器備援（後端 feat/planner-primary-fallback）：PLANNER_* 是主要端點，主要滿載、逾時或冷卻中改用備援。
+      # PLANNER_FALLBACK_MODEL 空白 = 沒有備援。備援預設是 nccu-ollama（主要改指外部端點時，e4b 留在這裡當備援）。
+      PLANNER_FALLBACK_MODEL: ${PLANNER_FALLBACK_MODEL:-}
+      PLANNER_FALLBACK_BASE_URL: ${PLANNER_FALLBACK_BASE_URL:-http://nccu-ollama:11434/v1}
+      PLANNER_FALLBACK_API_KEY: ${PLANNER_FALLBACK_API_KEY:-ollama-no-auth}
+      PLANNER_FALLBACK_EXTRA: ${PLANNER_FALLBACK_EXTRA:-}
+      PLANNER_FALLBACK_TIMEOUT: ${PLANNER_FALLBACK_TIMEOUT:-20}
+      PLANNER_MAX_CONCURRENT: ${PLANNER_MAX_CONCURRENT:-2}
+      PLANNER_QUEUE_WAIT: ${PLANNER_QUEUE_WAIT:-1}
+      PLANNER_COOLDOWN_AFTER: ${PLANNER_COOLDOWN_AFTER:-3}
+      PLANNER_COOLDOWN: ${PLANNER_COOLDOWN:-60}
+      SEARCH_DEVICE: ${SEARCH_DEVICE:-auto}
+      SEARCH_RERANK: ${SEARCH_RERANK:-auto}
+      # 韌性（後端 PR #13）：規劃器逾時秒數；GPU 出錯改用 CPU 上的同一套檢索（preload 啟動時就載入 CPU 版 e5，
+      # 多約 2 GiB RAM）；同一層連續 N 次執行環境錯誤後冷卻幾秒。
+      PLANNER_TIMEOUT: ${PLANNER_TIMEOUT:-20}
+      SEARCH_CPU_FALLBACK: ${SEARCH_CPU_FALLBACK:-preload}
+      SEARCH_FALLBACK_AFTER: ${SEARCH_FALLBACK_AFTER:-3}
+      SEARCH_FALLBACK_COOLDOWN: ${SEARCH_FALLBACK_COOLDOWN:-300}
       AGENT_TIMEOUT_SEC: ${AGENT_TIMEOUT_SEC:-600}
       AGENT_MAX_STEPS: ${AGENT_MAX_STEPS:-8}
       MOODLE_MCP_URL: ${MOODLE_MCP_URL:-}

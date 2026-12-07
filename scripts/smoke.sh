@@ -43,8 +43,9 @@ check_soft() {
   return 0
 }
 
-_health_backend() {
-  curl -fsS --max-time 10 "$(web_url)/api/health" | grep -q "\"search_backend\": *\"$(search_backend)\""
+# the search engine loaded and the next request has an engine to go to (route gpu or cpu, not unavailable)
+_health_search() {
+  curl -fsS --max-time 10 "$(web_url)/api/health" | grep -Eq '"route": *"(gpu|cpu)"'
 }
 _terms_current() {
   curl -fsS --max-time 10 "$(web_url)/api/terms" | grep -q "\"current\": *\"$(lock_get "$ROOT/data.lock" TERM)\""
@@ -109,11 +110,11 @@ cmd_smoke() {
     env_int "$key" >/dev/null || { warn "smoke FAIL invalid $key"; return 1; }
   done
   wait_healthy || { warn "smoke FAIL /api/health did not answer 200 in time (SMOKE_HEALTH_TIMEOUT)"; return 1; }
-  check "/api/health search_backend=$(search_backend)" _health_backend || return 1
+  check "/api/health search route gpu or cpu" _health_search || return 1
   check "/api/terms current=$(lock_get "$ROOT/data.lock" TERM)" _terms_current || return 1
   check "/api/courses/<SMOKE_COURSE_ID>" _course_card || return 1
   check "Brain Agent endpoint /models" _llm_endpoint || return 1
-  if [[ "$(search_backend)" == v4 && "$(planner_setting)" == on ]]; then
+  if [[ "$(planner_setting)" == on ]]; then
     check "nccu-ollama /api/version" _planner || return 1
   fi
   check "app log file state/logs/app/app.jsonl writable" _app_log_file || return 1

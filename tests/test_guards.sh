@@ -337,7 +337,7 @@ printf 'COMPOSE_PROJECT_NAME=nccu-test\nMONITORING=on\nSENTRY_DSN=http://k@nccu-
 smoke_with() {   # smoke_with GLITCHTIP_RC APP_LOG_RC: cmd_smoke with every check stubbed
   local gt_rc="$1" log_rc="$2"
   (
-    wait_healthy() { :; }; _health_backend() { :; }; _terms_current() { :; }; _course_card() { :; }
+    wait_healthy() { :; }; _health_search() { :; }; _terms_current() { :; }; _course_card() { :; }
     _llm_endpoint() { :; }; _planner() { :; }
     _app_log_file() { return "$log_rc"; }; _glitchtip() { return "$gt_rc"; }; _sentry_dsn_host() { return "$gt_rc"; }
     cmd_smoke
@@ -352,13 +352,19 @@ r="$(run smoke_with 0 0)"
 eq "$(rc_of "$r")|$(has "$r" "WARN")" "0|no" "all fine: no warning"
 
 section "env_problems checks every numeric setting"
-printf "${base}COMPOSE_PROJECT_NAME=nccu-test\nWEB_PORT=70000\nPG_PORT=15440\nAGENT_TIMEOUT_SEC=ten\nRRF_K=0\nHOST_UID=abc\nHOST_GID=1000\n" > "$ENV_FILE"
+printf "${base}COMPOSE_PROJECT_NAME=nccu-test\nWEB_PORT=70000\nPG_PORT=15440\nAGENT_TIMEOUT_SEC=ten\nAGENT_MAX_STEPS=0\nHOST_UID=abc\nHOST_GID=1000\n" > "$ENV_FILE"
 probs="$(env_problems)"
 eq "$(grep -c '^WEB_PORT' <<<"$probs")" 1 "WEB_PORT out of range"
 eq "$(grep -c '^AGENT_TIMEOUT_SEC' <<<"$probs")" 1 "AGENT_TIMEOUT_SEC not a number"
-eq "$(grep -c '^RRF_K' <<<"$probs")" 1 "RRF_K zero"
+eq "$(grep -c '^AGENT_MAX_STEPS' <<<"$probs")" 1 "AGENT_MAX_STEPS zero"
 eq "$(grep -c '^HOST_UID' <<<"$probs")" 1 "HOST_UID not a number"
 eq "$(grep -c '^PG_PORT\|^HOST_GID' <<<"$probs")" 0 "valid values pass"
+
+section "env_problems lists settings removed with the old search"
+printf "${base}COMPOSE_PROJECT_NAME=nccu-test\nSEARCH_BACKEND=v4\nV4_DEVICE=cpu\nV4_PLANNER_MODEL=gemma4:e4b\n" > "$ENV_FILE"
+probs="$(env_problems)"
+eq "$(grep -c 'is no longer used' <<<"$probs")" 3 "three old names reported (init stops on any problem)"
+eq "$(grep -c '^V4_DEVICE is no longer used (renamed to SEARCH_DEVICE)' <<<"$probs")" 1 "names the new setting"
 
 section "takeover record survives deleting the old directory (label through a symlink)"
 mkdir -p "$TMP/disk/old"; ln -s "$TMP/disk" "$TMP/ws"

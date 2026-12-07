@@ -98,7 +98,6 @@ is_url() { [[ "$1" == https://* ]]; }
 INT_SETTINGS=(
   WEB_PORT:18090:1:65535 APP_PORT:18010:1:65535 PG_PORT:15440:1:65535 LLM_TUNNEL_PORT:11435:1:65535
   SMOKE_HEALTH_TIMEOUT:300:1:86400 AGENT_TIMEOUT_SEC:600:1:86400 AGENT_MAX_STEPS:8:1:1000
-  RRF_K:60:1:100000 RRF_CANDIDATES:50:1:100000
   HOST_UID::0:2147483647 HOST_GID::0:2147483647
   GLITCHTIP_PORT:18020:1:65535
 )
@@ -175,11 +174,35 @@ state_subdir() {
 # ── flags ───────────────────────────────────────────────────────────────
 
 gpu_setting()     { local v; v="$(env_get NCCU_GPU)"; echo "${v:-auto}"; }
-search_backend()  { local v; v="$(env_get SEARCH_BACKEND)"; echo "${v:-v4}"; }
 planner_setting() { local v; v="$(env_get PLANNER)"; echo "${v:-on}"; }
 monitoring_setting() { local v; v="$(env_get MONITORING)"; echo "${v:-off}"; }
 cloudflare_on()   { [[ "$(env_get CLOUDFLARE_TUNNEL)" == "on" ]]; }
 tunnel_target()   { env_get LLM_TUNNEL_TARGET; }
+
+# Settings renamed or removed with the old search (2026/12). The backend refuses to start on an
+# old name (an ignored V4_DEVICE=cpu would load onto the GPU); init stops first and says what to
+# write instead. Never renamed automatically: the operator edits .env.
+removed_setting_hint() {
+  case "$1" in
+    V4_PLANNER_MODEL|V4_PLANNER_BASE_URL|V4_PLANNER_API_KEY|V4_PLANNER_EXTRA|V4_PLANNER_TIMEOUT)
+      echo "renamed to ${1#V4_}" ;;
+    V4_DEVICE|V4_RERANK|V4_CPU_FALLBACK|V4_FALLBACK_AFTER|V4_FALLBACK_COOLDOWN)
+      echo "renamed to SEARCH_${1#V4_}" ;;
+    SEARCH_BACKEND) echo "removed: course_search is the only search; roll back with ./deploy.sh rollback" ;;
+    RRF_K|RRF_CANDIDATES) echo "removed: only the old search used it" ;;
+    V4_*) echo "removed (no new name)" ;;
+    *) return 1 ;;
+  esac
+}
+
+# removed_settings -> one line per old name set in .env (commented lines do not count)
+removed_settings() {
+  local key hint
+  [[ -f "$ENV_FILE" ]] || return 0
+  while IFS= read -r key; do
+    if hint="$(removed_setting_hint "$key")"; then echo "$key is no longer used ($hint); edit .env"; fi
+  done < <(sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' "$ENV_FILE" | sort -u)
+}
 
 # The compose project name is also the container name prefix (compose.yml uses
 # ${COMPOSE_PROJECT_NAME:-nccu}-xxx), so the two can never disagree: a second stack on the
@@ -215,11 +238,11 @@ use_gpu() {
   esac
 }
 
-# compose_profiles BACKEND PLANNER(on|off) TUNNEL_TARGET CLOUDFLARE(on|off) [MONITORING(on|off)]
+# compose_profiles PLANNER(on|off) TUNNEL_TARGET CLOUDFLARE(on|off) [MONITORING(on|off)]
 # -> comma list.
 compose_profiles() {
-  local backend="$1" planner="$2" target="$3" cloudflare="$4" monitoring="${5:-off}" p=()
-  if [[ "$backend" == "v4" && "$planner" == "on" ]]; then p+=(planner); fi
+  local planner="$1" target="$2" cloudflare="$3" monitoring="${4:-off}" p=()
+  if [[ "$planner" == "on" ]]; then p+=(planner); fi
   if [[ -n "$target" ]]; then p+=(llm-tunnel); fi
   if [[ "$cloudflare" == "on" ]]; then p+=(cloudflare); fi
   if [[ "$monitoring" == "on" ]]; then p+=(monitoring); fi
@@ -227,11 +250,10 @@ compose_profiles() {
   echo "${p[*]}"
 }
 
-# model_needed KIND BACKEND RERANK(0|1) PLANNER ROW_BACKEND ROW_NEED: should a models.lock
-# row be fetched? ROW_NEED "rerank" = only when the reranker runs; ollama rows only with the planner.
+# model_needed KIND RERANK(0|1) PLANNER ROW_NEED: should a models.lock row be fetched?
+# ROW_NEED "rerank" = only when the reranker runs; ollama rows only with the planner.
 model_needed() {
-  local kind="$1" backend="$2" rerank="$3" planner="$4" row_backend="$5" need="$6"
-  [[ "$row_backend" == "$backend" ]] || return 1
+  local kind="$1" rerank="$2" planner="$3" need="$4"
   if [[ "$need" == "rerank" && "$rerank" != 1 ]]; then return 1; fi
   if [[ "$kind" == "ollama" && "$planner" != "on" ]]; then return 1; fi
   return 0

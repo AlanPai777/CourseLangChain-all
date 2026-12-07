@@ -67,16 +67,15 @@ jobs:
           pg_hash=""
           set_env() { sed -i "s|^$1=.*|$1=$2|" .env; }
           for gpu in on off; do
-            for mode in v4:on v4:off legacy:off; do
+            for planner in on off; do
               for tunnel in "" "user@llm-host.example"; do
                 for monitoring in off on; do
-                  backend="${mode%:*}"; planner="${mode#*:}"
-                  set_env NCCU_GPU "$gpu"; set_env SEARCH_BACKEND "$backend"; set_env PLANNER "$planner"
+                  set_env NCCU_GPU "$gpu"; set_env PLANNER "$planner"
                   set_env LLM_TUNNEL_TARGET "$tunnel"; set_env MONITORING "$monitoring"
                   ./deploy.sh init >/dev/null
                   docker compose config -q
                   services="$(docker compose config --services | sort | tr '\n' ' ')"
-                  echo "gpu=$gpu backend=$backend planner=$planner tunnel=${tunnel:+on} monitoring=$monitoring: $services"
+                  echo "gpu=$gpu planner=$planner tunnel=${tunnel:+on} monitoring=$monitoring: $services"
                   h="$(docker compose config --hash nccu-postgres | awk '{print $2}')"
                   [ -z "$pg_hash" ] && pg_hash="$h"
                   [ "$h" = "$pg_hash" ] || { echo "nccu-postgres hash changed in this combination"; exit 1; }
@@ -183,16 +182,6 @@ jobs:
           # the backend's runner: every tests/test_*.py in its own process; fails on any
           # failure, crash or missing result line
           uv run python -m tests
-      - name: harness tests with SEARCH_BACKEND=v4
-        working-directory: CourseLangChain
-        env:
-          OPENAI_API_KEY: ci-dummy
-          OPENAI_MODEL: ci-dummy
-          OPENAI_BASE_URL: http://127.0.0.1:9/v1
-          DATABASE_URL: postgresql://ci:ci@127.0.0.1:1/ci
-          HF_HUB_OFFLINE: "1"
-          SEARCH_BACKEND: v4
-        run: uv run python -m tests harness memory mcp output untrusted input_sanitizer brain_prompt
 
   frontend:
     runs-on: ubuntu-latest

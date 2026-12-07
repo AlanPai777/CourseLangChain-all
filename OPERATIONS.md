@@ -12,6 +12,7 @@
 | nccu-ollama | 無 | v4 的規劃器（gemma4:e4b），profile planner |
 | nccu-llm-tunnel | 127.0.0.1:11435 | ssh 轉送遠端 ollama，profile llm-tunnel |
 | nccu-tunnel | 無 | Cloudflare Tunnel，profile cloudflare |
+| nccu-mini-tunnel | 無 | 反向 ssh tunnel 到另一台機器上的 HTTPS 反向代理，`compose.mini-tunnel.yml`（選用，host 網路），見下面「對外入口（反向 ssh tunnel）」 |
 | nccu-ops | 無 | 一次性容器，`./deploy.sh data` 用它跑 ops.deploy |
 | nccu-glitchtip | 127.0.0.1:18020 | GlitchTip 7.0.0（錯誤回報與通知信），profile monitoring，volume `nccu_glitchtip-uploads` |
 | nccu-glitchtip-db | 無 | GlitchTip 的 PostgreSQL 18，profile monitoring，volume `nccu_glitchtip-pg` |
@@ -104,6 +105,24 @@ profile 關掉時，容器不會自己停。update 與 up 的 `--remove-orphans`
 | `MONITORING=off` | `docker compose --profile monitoring rm -sf nccu-glitchtip nccu-glitchtip-db` |
 
 Cloudflare Tunnel 要用 `.env` 的 `CLOUDFLARE_TUNNEL=on` 開，不要手動 `docker compose --profile cloudflare up`：手動起的不在 `COMPOSE_PROFILES` 裡，update 不會管它，不會更新也不會停。
+
+### 對外入口（反向 ssh tunnel）
+
+另一種對外方式：另一台機器（例如家裡的電腦）跑 HTTPS 反向代理，nccu-mini-tunnel 用 `ssh -R` 從這台主機連過去，把代理那端的 `127.0.0.1:28090` 接到這台主機的 nccu-web。這台主機不開對外埠。服務不在 compose.yml，而在選用的 `compose.mini-tunnel.yml`，由 `COMPOSE_EXTRA_FILES` 帶進 `COMPOSE_FILE`；沒有 profile。金鑰、代理那端的限制、第一次設定見 [mini-tunnel/README.md](mini-tunnel/README.md)。
+
+| 動作 | 指令 |
+|---|---|
+| 啟用 | `.env` 填 `MINI_TUNNEL_TARGET`、`MINI_TUNNEL_SSH_PORT`（建議也填 `MINI_HEALTH_URL`），`COMPOSE_EXTRA_FILES=compose.mini-tunnel.yml`；`./deploy.sh init`；`docker compose up -d nccu-mini-tunnel` |
+| 關閉 | `docker compose rm -sf nccu-mini-tunnel`；`.env` 拿掉 `COMPOSE_EXTRA_FILES` 裡的這個檔；`./deploy.sh init` |
+| 改了 `MINI_*` | `docker compose up -d nccu-mini-tunnel`（只重建這個容器） |
+| 改了 `mini-tunnel/` 的 Dockerfile 或腳本 | `docker compose build nccu-mini-tunnel && docker compose up -d nccu-mini-tunnel` |
+
+和 deploy.sh 的關係：
+
+- `up`、`update` 的 `--remove-orphans` 不會刪它（它在 `COMPOSE_FILE` 裡）；每次 up 都會一起起來。`build`、`prune` 不碰它的映像（`nccu-mini-tunnel:local`）；`smoke` 不經過它。
+- `rollback` 回到啟用之前的快照時，那份 `.env` 的 `COMPOSE_FILE` 沒有這個檔，`--remove-orphans` 會刪掉容器，對外入口跟著關掉。要再開就照上表啟用。
+- 回到還沒有 `compose.mini-tunnel.yml` 的 commit 時，`.env` 的 `COMPOSE_EXTRA_FILES` 要先拿掉這個檔，否則 init 找不到檔案會停下。所以第一次啟用時，先用一般的 update 部署含這個檔的版本，成功之後才改 `.env`，`last_good` 就不會帶著這個設定。
+- 手動下 `docker compose` 時不要加 `-f compose.yml`：沒帶這個檔又加 `--remove-orphans` 會刪掉它。不加 `-f` 時用的是 `.env` 的 `COMPOSE_FILE`。
 
 `SMOKE_HEALTH_TIMEOUT`（預設 300 秒）：smoke 等 `/api/health` 的時間。GPU 版啟動要載入 e5、重排與 CPU 備援。
 

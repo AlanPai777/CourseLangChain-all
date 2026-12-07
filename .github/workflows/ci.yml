@@ -42,7 +42,7 @@ jobs:
       - name: shellcheck
         run: |
           docker run --rm -v "$PWD:/mnt" -w /mnt koalaman/shellcheck:v0.10.0@sha256:2097951f02e735b613f4a34de20c40f937a6c8f18ecb170612c88c34517221fb -x -S warning \
-            deploy.sh scripts/*.sh tests/*.sh
+            deploy.sh scripts/*.sh tests/*.sh mini-tunnel/*.sh
       - name: shell unit tests
         run: |
           bash tests/test_lib.sh
@@ -105,6 +105,29 @@ jobs:
               done
             done
           done
+      - name: render with compose.mini-tunnel.yml
+        run: |
+          # the optional reverse-tunnel file: added through COMPOSE_EXTRA_FILES, it must not touch
+          # the other services (same hashes), and the tunnel stays off the compose network
+          set_env() { sed -i "s|^$1=.*|$1=$2|" .env; }
+          before="$(docker compose config --hash '*' | sort)"
+          touch mini-tunnel/svc_ed25519 mini-tunnel/known_hosts
+          set_env COMPOSE_EXTRA_FILES compose.mini-tunnel.yml
+          set_env MINI_TUNNEL_TARGET user@proxy-host.example
+          set_env MINI_TUNNEL_SSH_PORT 22
+          ./deploy.sh init >/dev/null
+          docker compose config -q
+          after="$(docker compose config --hash '*' | grep -v '^nccu-mini-tunnel ' | sort)"
+          [ "$before" = "$after" ] || { echo "compose.mini-tunnel.yml changes other services:"; diff <(echo "$before") <(echo "$after"); exit 1; }
+          cfg="$(docker compose config --format json)"
+          jq -e '.services["nccu-mini-tunnel"]
+                 | .container_name == "nccu-mini-tunnel" and .network_mode == "host"
+                   and ((.ports // []) | length == 0) and .read_only == true
+                   and (.cap_drop | index("ALL") != null) and (.profiles // [] | length == 0)' <<<"$cfg" >/dev/null ||
+            { echo "nccu-mini-tunnel: project-prefixed name, host network, no ports, read-only, cap_drop ALL, no profile"; exit 1; }
+          # without the target the file must not render (init stops instead of starting a broken tunnel)
+          set_env MINI_TUNNEL_TARGET ""
+          if docker compose config -q 2>/dev/null; then echo "compose.mini-tunnel.yml renders without MINI_TUNNEL_TARGET"; exit 1; fi
 
   contract:
     # data.lock 記的成品 contract 要和後端 submodule 的 contract.yaml 一致，
@@ -196,3 +219,5 @@ jobs:
         run: |
           docker build -t nccu-svc-tunnel:ci \
             --build-arg TUNNEL_UID=1000 --build-arg LLM_TUNNEL_TARGET=user@llm-host.example llm-tunnel
+      - name: mini tunnel
+        run: docker build -t nccu-mini-tunnel:ci --build-arg TUNNEL_UID=1000 mini-tunnel

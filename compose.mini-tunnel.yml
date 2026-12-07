@@ -1,0 +1,44 @@
+# 對外入口用的反向 ssh tunnel（選用）。另一台機器上的反向代理做 HTTPS 與 host 分流，
+# 這個容器用 ssh -R 把代理那端的 127.0.0.1:28090 接到這台主機的 nccu-web（127.0.0.1:WEB_PORT）。
+# 主機不開任何對外埠。金鑰、代理那端的限制見 mini-tunnel/README.md；啟用、關閉見 OPERATIONS.md。
+#
+# 啟用：.env 設 COMPOSE_EXTRA_FILES=compose.mini-tunnel.yml，再 ./deploy.sh init 與
+#       docker compose up -d nccu-mini-tunnel。之後 up、update 都會帶著它。
+# - 沒有 profile：檔案在 COMPOSE_FILE 裡就啟用，不在就不存在。
+# - network_mode host：不加入 compose 的 default 網路，經主機的 127.0.0.1 連 nccu-web。
+# - 映像不由 deploy.sh build 或 prune 管理（名稱不同）；Dockerfile 改了要自己
+#   docker compose build nccu-mini-tunnel。
+services:
+  nccu-mini-tunnel:
+    build:
+      context: ./mini-tunnel
+      args:
+        TUNNEL_UID: ${HOST_UID:?HOST_UID 未設定}
+    image: ${COMPOSE_PROJECT_NAME:-nccu}-mini-tunnel:local
+    container_name: ${COMPOSE_PROJECT_NAME:-nccu}-mini-tunnel
+    restart: unless-stopped
+    network_mode: host
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    environment:
+      # ssh 目標 user@host 與埠，只在 .env
+      MINI_TUNNEL_TARGET: ${MINI_TUNNEL_TARGET:?MINI_TUNNEL_TARGET 未設定}
+      MINI_TUNNEL_SSH_PORT: ${MINI_TUNNEL_SSH_PORT:?MINI_TUNNEL_SSH_PORT 未設定}
+      MINI_COURSE_UPSTREAM: 127.0.0.1:${WEB_PORT:-18090}
+      # 從外面繞一圈的健康檢查網址（例：https://<課程子網域>/api/health）；空白就只看 ssh 在不在
+      MINI_HEALTH_URL: ${MINI_HEALTH_URL:-}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ./mini-tunnel/svc_ed25519:/keys/svc_ed25519:ro
+      - ./mini-tunnel/known_hosts:/keys/known_hosts:ro
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/healthcheck.sh"]
+      interval: 60s
+      timeout: 15s
+      retries: 3
+      start_period: 30s

@@ -295,6 +295,33 @@ r="$(FAKE_IMAGES="" run rollback_to "$STATE_DIR/snap" 0)"
 eq "$(rc_of "$r")" 1 "missing image: refused"
 eq "$(has "$r" "is gone")" yes "says which image is gone"
 
+section "rollback runs the smoke of the version it checked out, in a new process"
+# Two commits whose deploy.sh smoke differ. This process has the current scripts loaded; its
+# cmd_smoke must not be what checks the containers of the older version (review p16, round 2).
+export SMOKE_LOG="$TMP/smoke.log"
+printf '#!/usr/bin/env bash\n[[ "$1" == smoke ]] && echo "old smoke" >> "$SMOKE_LOG"\nexit "${FAKE_OLD_SMOKE_RC:-0}"\n' > "$G/deploy.sh"
+chmod +x "$G/deploy.sh"
+git -C "$G" add deploy.sh && git -C "$G" -c user.name=t -c user.email=t@example.com commit -q -m old
+old_commit="$(git -C "$G" rev-parse HEAD)"
+printf '#!/usr/bin/env bash\n[[ "$1" == smoke ]] && echo "new smoke" >> "$SMOKE_LOG"\nexit 0\n' > "$G/deploy.sh"
+git -C "$G" -c user.name=t -c user.email=t@example.com commit -q -am new
+new_commit="$(git -C "$G" rev-parse HEAD)"
+printf 'COMMIT=%s\nAPP_TAG=aaaaaaa-cpu-000000\nWEB_TAG=bbbbbbb-000000\nRELEASE=r1\nENV_COPY=%s\n' "$old_commit" "$STATE_DIR/env.copy" > "$STATE_DIR/snap_old"
+rollback_old() {   # rollback_old [ENV...]: rollback_to the old commit with this process's cmd_smoke failing loudly
+  ( cmd_smoke() { echo "loaded smoke" >> "$SMOKE_LOG"; return 1; }
+    export FAKE_IMAGES="nccu-test-app:aaaaaaa-cpu-000000 nccu-test-web:bbbbbbb-000000" FAKE_PG_HASH=aaa FAKE_WANT_HASH=aaa
+    for kv in "$@"; do export "${kv?}"; done
+    rollback_to "$STATE_DIR/snap_old" 0 )
+}
+rm -f "$SMOKE_LOG"; git -C "$G" checkout -q --detach "$new_commit"
+r="$(run rollback_old)"
+eq "$(rc_of "$r")|$(git -C "$G" rev-parse HEAD)" "0|$old_commit" "rolled back to the old commit"
+eq "$(cat "$SMOKE_LOG")" "old smoke" "the old version's smoke ran, not the loaded one nor the new one"
+rm -f "$SMOKE_LOG"; git -C "$G" checkout -q --detach "$new_commit"
+r="$(run rollback_old FAKE_OLD_SMOKE_RC=1)"
+eq "$(rc_of "$r")|$(has "$r" "needs a person")|$(cat "$SMOKE_LOG")" "1|yes|old smoke" "the old smoke failing still stops the rollback"
+git -C "$G" checkout -q --detach "$new_commit"
+
 section "mask_url"
 eq "$(mask_url 'https://user:secret@host/r/115?token=abc')" 'https://***@host/r/115?***' "userinfo and query masked"
 eq "$(mask_url 'https://host/r/115')" 'https://host/r/115' "plain URL unchanged"
@@ -366,6 +393,19 @@ probs="$(env_problems)"
 eq "$(grep -c 'is no longer used' <<<"$probs")" 4 "four old names reported (init stops on any problem)"
 eq "$(grep -c '^PLANNER is no longer used (removed: the planner is always on' <<<"$probs")" 1 "PLANNER switch removed"
 eq "$(grep -c '^V4_DEVICE is no longer used (renamed to SEARCH_DEVICE)' <<<"$probs")" 1 "names the new setting"
+
+section "env_problems: planner numbers and PLANNER_EXTRA"
+pbase="OPENAI_BASE_URL=x\nOPENAI_MODEL=y\nDATA_SOURCE=/d\nHF_CACHE_DIR=/h\nCOMPOSE_PROJECT_NAME=nccu-test\nPLANNER_BASE_URL=p\nPLANNER_MODEL=q\n"
+printf "${pbase}PLANNER_TIMEOUT=8\nPLANNER_QUEUE_WAIT=0\nPLANNER_MAX_CONCURRENT=2\nPLANNER_MAX_QUEUE=0\nPLANNER_EXTRA={\"chat_template_kwargs\": {\"enable_thinking\": false}}\n" > "$ENV_FILE"
+eq "$(env_problems)" "" "valid values (QUEUE_WAIT 0, MAX_QUEUE 0, a JSON object): no problems"
+printf "${pbase}PLANNER_TIMEOUT=0\nPLANNER_QUEUE_WAIT=-1\nPLANNER_MAX_CONCURRENT=0\nPLANNER_MAX_QUEUE=x\nPLANNER_EXTRA=[1]\n" > "$ENV_FILE"
+probs="$(env_problems)"
+for key in PLANNER_TIMEOUT PLANNER_QUEUE_WAIT PLANNER_MAX_CONCURRENT PLANNER_MAX_QUEUE PLANNER_EXTRA; do
+  eq "$(grep -c "^$key must be" <<<"$probs")" 1 "$key out of range or malformed"
+done
+printf "${pbase}PLANNER_TIMEOUT=1.5\nPLANNER_EXTRA={not json\n" > "$ENV_FILE"
+probs="$(env_problems)"
+eq "$(grep -c '^PLANNER_TIMEOUT' <<<"$probs")|$(grep -c '^PLANNER_EXTRA must be a JSON object' <<<"$probs")" "0|1" "1.5 seconds fine; broken JSON reported"
 
 section "env_problems: the planner endpoint is required"
 printf "OPENAI_BASE_URL=x\nOPENAI_MODEL=y\nDATA_SOURCE=/d\nHF_CACHE_DIR=/h\nCOMPOSE_PROJECT_NAME=nccu-test\nPLANNER_BASE_URL=\n" > "$ENV_FILE"

@@ -46,7 +46,7 @@ docker logs nccu-llm-tunnel              # 認證失敗、主機金鑰不符
 - `./deploy.sh smoke` 從 nccu-app 容器裡打 `PLANNER_BASE_URL` 的 `/models`；打不到就算失敗（`update` 會自動回滾）。清單裡有不只一個模型時（ollama、LiteLLM 這類端點），`PLANNER_MODEL` 也要在清單裡；只有一個時不比對名稱，因為 llama.cpp server 不看請求裡的模型名稱。nccu-app 在 `nccu_default` 網路（一般 bridge，可以連外）。
 - 規劃器停機期間：
   - 任何 `./deploy.sh update` 都會在 smoke 失敗並自動回滾，和檢索無關的緊急修正也一樣。這是沒有備援的直接結果，要先讓規劃器恢復再部署。
-  - 回滾回去的版本 smoke 也打不到規劃器，結果是 `smoke still fails after rolling back to ...; needs a person`。這時容器已經回到舊版，只是 smoke 沒過；`./deploy.sh status` 與 `docker compose ps` 可以確認，不必當成回滾失敗處理。規劃器恢復後再跑一次 `./deploy.sh smoke`。
+  - 回滾回去的版本若也用外部規劃器（這次改動之後的版本），它的 smoke 也打不到規劃器，結果是 `smoke still fails after rolling back to ...; needs a person`。這時容器已經回到舊版，只是 smoke 沒過，`state/current`、`state/last_good` 也還沒更新；`./deploy.sh status` 與 `docker compose ps` 可以確認，不必當成回滾失敗處理。規劃器恢復後再跑一次 `./deploy.sh smoke`。
 
 ```bash
 ./deploy.sh smoke                                   # 「planner endpoint /models」那一項
@@ -84,7 +84,7 @@ nvidia-smi
 1. 先備份 `.env`，例如 `cp -p .env state/env.before-rename`。回滾不會還原改名前的那份（見步驟 4），舊名字設過的非預設值只留在這份備份裡。
 2. 改 `.env`：照上表改名或刪掉舊名稱，填 `PLANNER_BASE_URL`、`PLANNER_MODEL`（需要時加 `PLANNER_API_KEY`、`PLANNER_EXTRA`）。**`OLLAMA_DIR` 這一行先留著**：回滾到舊版時，舊的 compose 把它當必填，少了它舊版起不來。舊版的 compose 對新名稱視而不見、對舊名稱有預設值，所以先改 `.env` 不影響正在跑的版本。
 3. `./deploy.sh update`。新版的 compose 沒有 nccu-ollama，`up --remove-orphans` 會把 nccu-ollama 容器移除。`OLLAMA_DIR` 裡的模型檔與 ollama 映像不會被刪：`./deploy.sh prune` 只清這個專案的 app、web、svc-tunnel 映像。
-4. 回滾（`./deploy.sh rollback`，或 update 失敗時自動回滾）：checkout 舊版、把 `.env` 換成 snapshot 裡的副本、`up`、跑舊版的 smoke（`scripts/update.sh` 的 `rollback_to`）。
+4. 回滾（`./deploy.sh rollback`，或 update 失敗時自動回滾）：checkout 舊版、把 `.env` 換成 snapshot 裡的副本、`up`，再用新的行程跑 checkout 出來那一版自己的 `./deploy.sh smoke`（`scripts/update.sh` 的 `rollback_to`）。手動 rollback 時 deploy.sh 是從新版啟動的，所以 smoke 不能用已經載入的那一份；兩條路跑的都是舊版的 smoke，舊版的 smoke 檢查的是 nccu-ollama，不是外部規劃器。
    - 換回來的 `.env` 是**步驟 3 的 update 一開始拍的**，也就是已經改成新名字的那份：update 失敗時用它自動回滾；update 成功後它成為 `state/last_good`，之後的 `./deploy.sh rollback` 用的也是它。改名前的 `.env` 只出現在更早的 snapshot（`state/snapshots/env.*` 只留最新 20 份），不保證還在，所以步驟 1 要自己備份。
    - 舊版的 compose 讀不到新名字，`V4_*` 全部用預設值：`V4_DEVICE` 與 `V4_RERANK` 變 auto、`V4_PLANNER_TIMEOUT` 變 20、`V4_CPU_FALLBACK` 變 preload。原本設了非預設值的，回滾後照步驟 1 的備份把那幾行舊名字加回 `.env`，再 `./deploy.sh up`。**最要緊的是 `V4_DEVICE=cpu`**：和線上共用 GPU 的測試機少了它，回滾後的舊版會把 e5 與重排（約 2.2–2.8 GB）載到線上那張卡上；從回滾到補回這段期間就已經在用 GPU。
    - `up` 時舊的 compose 會照 snapshot 裡舊 init 寫的 planner profile 重新建 nccu-ollama。回滾不會跑 `./deploy.sh models`：e4b 要還在 `OLLAMA_DIR`，不在的話 nccu-ollama 起得來，但規劃器每題都失敗，舊版會改用原句與規則搜尋（舊版的行為），要補就在回滾後跑一次 `./deploy.sh models`。ollama 映像（compose 釘了 digest）不在時，`up` 會重新下載，主機要能連外。

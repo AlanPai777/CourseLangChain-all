@@ -98,6 +98,7 @@ is_url() { [[ "$1" == https://* ]]; }
 INT_SETTINGS=(
   WEB_PORT:18090:1:65535 APP_PORT:18010:1:65535 PG_PORT:15440:1:65535 LLM_TUNNEL_PORT:11435:1:65535
   SMOKE_HEALTH_TIMEOUT:300:1:86400 AGENT_TIMEOUT_SEC:600:1:86400 AGENT_MAX_STEPS:8:1:1000
+  PLANNER_MAX_CONCURRENT:2:1:1000 PLANNER_MAX_QUEUE:20:0:100000
   HOST_UID::0:2147483647 HOST_GID::0:2147483647
   GLITCHTIP_PORT:18020:1:65535
 )
@@ -193,6 +194,33 @@ removed_setting_hint() {
     V4_*) echo "removed (no new name)" ;;
     *) return 1 ;;
   esac
+}
+
+# planner_problems -> one line per planner setting the backend would refuse to start with:
+# the seconds must be numbers (PLANNER_TIMEOUT above 0, PLANNER_QUEUE_WAIT 0 or more) and
+# PLANNER_EXTRA a JSON object. The whole numbers are in INT_SETTINGS. Empty means the default.
+planner_problems() {
+  local key v
+  for key in PLANNER_TIMEOUT PLANNER_QUEUE_WAIT; do
+    v="$(env_get "$key")"
+    [[ -z "$v" ]] && continue
+    if [[ ! "$v" =~ ^([0-9]+(\.[0-9]+)?|\.[0-9]+)$ ]] ||
+       { [[ "$key" == PLANNER_TIMEOUT ]] && ! awk -v x="$v" 'BEGIN { exit !(x > 0) }'; }; then
+      printf '%s must be a number of seconds%s (got %q); fix it in .env\n' "$key" \
+        "$([[ "$key" == PLANNER_TIMEOUT ]] && echo ' above 0' || echo ', 0 or more')" "$v"
+    fi
+  done
+  v="$(env_get PLANNER_EXTRA)"
+  [[ -z "$v" ]] && return 0
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import json, sys; sys.exit(0 if isinstance(json.loads(sys.argv[1]), dict) else 1)' "$v" 2>/dev/null ||
+      echo "PLANNER_EXTRA must be a JSON object, e.g. {\"chat_template_kwargs\": {\"enable_thinking\": false}}; fix it in .env"
+  elif command -v jq >/dev/null 2>&1; then
+    jq -e 'type == "object"' >/dev/null 2>&1 <<<"$v" ||
+      echo "PLANNER_EXTRA must be a JSON object, e.g. {\"chat_template_kwargs\": {\"enable_thinking\": false}}; fix it in .env"
+  else
+    echo "PLANNER_EXTRA is set but neither python3 nor jq is here to check it is a JSON object; install one or leave it empty"
+  fi
 }
 
 # removed_settings -> one line per old name set in .env (commented lines do not count)

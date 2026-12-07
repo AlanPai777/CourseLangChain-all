@@ -148,6 +148,7 @@ env_problems() {
   [[ -n "$(env_get OPENAI_MODEL)" ]] || echo "OPENAI_MODEL is empty"
   [[ -n "$(env_get PLANNER_BASE_URL)" ]] || echo "PLANNER_BASE_URL is empty (the planner's endpoint; the address lives only in this .env)"
   [[ -n "$(env_get PLANNER_MODEL)" ]] || echo "PLANNER_MODEL is empty"
+  planner_problems
   [[ -n "$(env_get DATA_SOURCE)" ]] || echo "DATA_SOURCE is empty (where the data release is, see README)"
   [[ -n "$(env_get HF_CACHE_DIR)" ]] || echo "HF_CACHE_DIR is empty"
   if [[ -n "$target" ]]; then

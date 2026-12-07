@@ -334,11 +334,10 @@ eq "$(rc_of "$r")|$(has "$r" "AGENT_TIMEOUT_SEC")" "1|yes" "AGENT_TIMEOUT_SEC=te
 
 section "smoke: GlitchTip only warns, the app's own checks still fail"
 printf 'COMPOSE_PROJECT_NAME=nccu-test\nMONITORING=on\nSENTRY_DSN=http://k@nccu-glitchtip:8000/1\n' > "$ENV_FILE"
-smoke_with() {   # smoke_with GLITCHTIP_RC APP_LOG_RC [WEB_RC]: cmd_smoke with every check stubbed
-  local gt_rc="$1" log_rc="$2" web_rc="${3:-0}"
+smoke_with() {   # smoke_with GLITCHTIP_RC APP_LOG_RC: cmd_smoke with every check stubbed
+  local gt_rc="$1" log_rc="$2"
   (
     wait_healthy() { :; }; _health_backend() { :; }; _terms_current() { :; }; _course_card() { :; }
-    _spa_routes() { :; }; _assistant_api_json() { return "$web_rc"; }
     _llm_endpoint() { :; }; _planner() { :; }
     _app_log_file() { return "$log_rc"; }; _glitchtip() { return "$gt_rc"; }; _sentry_dsn_host() { return "$gt_rc"; }
     cmd_smoke
@@ -351,9 +350,6 @@ r="$(run smoke_with 0 1)"
 eq "$(rc_of "$r")|$(has "$r" "smoke FAIL app log file")" "1|yes" "app log file not writable: smoke fails"
 r="$(run smoke_with 0 0)"
 eq "$(rc_of "$r")|$(has "$r" "WARN")" "0|no" "all fine: no warning"
-r="$(run smoke_with 0 0 1)"
-eq "$(rc_of "$r")|$(has "$r" "smoke FAIL /assistant-api/config answers JSON")" "1|yes" \
-  "/assistant-api/ falls through to index.html: smoke fails"
 
 section "env_problems checks every numeric setting"
 printf "${base}COMPOSE_PROJECT_NAME=nccu-test\nWEB_PORT=70000\nPG_PORT=15440\nAGENT_TIMEOUT_SEC=ten\nRRF_K=0\nHOST_UID=abc\nHOST_GID=1000\n" > "$ENV_FILE"

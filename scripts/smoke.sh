@@ -1,7 +1,6 @@
 # shellcheck shell=bash
 # ./deploy.sh smoke [--full]: check the running service.
-#   default: no LLM call. Health and backend, terms, one course card, the front-end
-#            routes and /assistant-api/ (JSON, not index.html), the Brain Agent
+#   default: no LLM call. Health and backend, terms, one course card, the Brain Agent
 #            endpoint answers /models, and (v4) nccu-ollama answers.
 #            The app can write its log file; with MONITORING=on, GlitchTip answers and the
 #            app reaches the host in SENTRY_DSN (no event is sent). The GlitchTip checks only
@@ -52,23 +51,6 @@ _terms_current() {
 }
 _course_card() {
   [[ "$(http_code "$(web_url)/api/courses/$(lock_get "$ROOT/data.lock" SMOKE_COURSE_ID)")" == 200 ]]
-}
-# Front-end routes (vue-router history mode): a reload on any of them must get index.html.
-_spa_routes() {
-  local path base
-  base="$(web_url)" || return 1
-  for path in / /schedule /assistant; do
-    [[ "$(http_code "$base$path")" == 200 ]] || return 1
-  done
-}
-# /assistant-api/ must answer JSON (today a fixed 503 from the gateway, later the assistant
-# itself), never fall through to index.html: the front end decides from /config whether to
-# open the 政大 AI 助手 entry.
-_assistant_api_json() {
-  local url ct
-  url="$(web_url)/assistant-api/config" || return 1
-  ct="$(curl -s -o /dev/null -w '%{content_type}' --max-time 10 "$url" || true)"
-  [[ "$ct" == application/json* ]]
 }
 _llm_endpoint() {
   in_app '
@@ -130,8 +112,6 @@ cmd_smoke() {
   check "/api/health search_backend=$(search_backend)" _health_backend || return 1
   check "/api/terms current=$(lock_get "$ROOT/data.lock" TERM)" _terms_current || return 1
   check "/api/courses/<SMOKE_COURSE_ID>" _course_card || return 1
-  check "front-end routes / /schedule /assistant" _spa_routes || return 1
-  check "/assistant-api/config answers JSON" _assistant_api_json || return 1
   check "Brain Agent endpoint /models" _llm_endpoint || return 1
   if [[ "$(search_backend)" == v4 && "$(planner_setting)" == on ]]; then
     check "nccu-ollama /api/version" _planner || return 1

@@ -8,6 +8,9 @@
 llm-tunnel/svc_ed25519
 llm-tunnel/svc_ed25519.pub
 llm-tunnel/known_hosts
+mini-tunnel/svc_ed25519
+mini-tunnel/svc_ed25519.pub
+mini-tunnel/known_hosts
 
 # deploy.sh 的狀態：線上 contract、資料暫存、部署紀錄、模型（預設位置）
 state/

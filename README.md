@@ -36,7 +36,7 @@ vi .env                 # 至少填 DATA_SOURCE、OPENAI_BASE_URL、OPENAI_MODEL
 | 啟動 | `docker compose up -d` | 只重建有變的容器 |
 | smoke | 健康檢查、學期、一門課的資料、LLM 端點、規劃器；`up` 另外實際問一題 | |
 
-完成後服務在 `http://127.0.0.1:18090`（只綁本機）。對外用 Cloudflare Tunnel，見下面的開關。
+完成後服務在 `http://127.0.0.1:18090`（只綁本機）。對外用 Cloudflare Tunnel（見下面的開關），或反向 ssh tunnel 到另一台機器上的 HTTPS 反向代理（見 [mini-tunnel/README.md](mini-tunnel/README.md)）。
 
 ## 資料成品
 
@@ -63,6 +63,7 @@ scp -r <部署主機>:<放成品的資料夾>/115-1_20261130-1131 /data/nccu-rel
 | `OPENAI_BASE_URL`、`OPENAI_MODEL`、`OPENAI_API_KEY` | 任何 OpenAI 相容端點 | Brain Agent 用的模型 |
 | `LLM_TUNNEL_TARGET` | `user@host` 或空白 | 有值時起 nccu-llm-tunnel，用 ssh 轉送遠端主機的 ollama，見 [llm-tunnel/README.md](llm-tunnel/README.md) |
 | `CLOUDFLARE_TUNNEL` | `off`（預設）、`on` | 起 Cloudflare Tunnel，要填 `TUNNEL_TOKEN` |
+| `COMPOSE_EXTRA_FILES` | 空白（預設）、`compose.mini-tunnel.yml` | 加上 `compose.mini-tunnel.yml` 時起 nccu-mini-tunnel（反向 ssh tunnel），要填 `MINI_TUNNEL_TARGET`、`MINI_TUNNEL_SSH_PORT`，見 [mini-tunnel/README.md](mini-tunnel/README.md) |
 | `MONITORING` | `off`（預設）、`on` | 起 GlitchTip（錯誤回報與通知信），第一次設定見 [OPERATIONS.md](OPERATIONS.md) 的「錯誤通知」 |
 | `SENTRY_DSN` | GlitchTip 專案的 DSN 或空白 | 有值時 app 把錯誤送到 GlitchTip；空白時不送 |
 | `HF_CACHE_DIR`、`OLLAMA_DIR` | 路徑 | 模型放哪裡；預設在 `state/` 底下 |
@@ -135,4 +136,5 @@ HOST_DENYLIST="..." bash scripts/check-public.sh --history
 | `models.lock`、`data.lock` | 模型版本、資料成品版本 |
 | `gateway/nginx.conf` | 掛進 nccu-web：`/api/` 轉 nccu-app，SSE 不緩衝；`/assistant-api/` 在 AI 助手部署前固定回 503 的 JSON；其他路徑回前端的 index.html |
 | `llm-tunnel/` | ssh 轉送的映像與說明 |
+| `compose.mini-tunnel.yml`、`mini-tunnel/` | 選用的對外入口：反向 ssh tunnel 的服務定義、映像與說明 |
 | `state/` | 不進 git：線上 contract、資料暫存、部署紀錄、app 的 log 檔、預設的模型目錄 |

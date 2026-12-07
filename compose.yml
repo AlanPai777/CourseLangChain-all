@@ -8,7 +8,7 @@
 # - .env 末尾有一段由 deploy.sh 管理的區塊（COMPOSE_FILE、COMPOSE_PROFILES、映像標籤），
 #   手動下 docker compose 時會用到同一組值。
 # - GPU 機器另外疊上 compose.gpu.yml（由 NCCU_GPU 決定，見 .env.example）。
-# - profile：planner（v4 的規劃器）、llm-tunnel（ssh 轉送到遠端 LLM）、cloudflare、ops（一次性的資料載入）、
+# - profile：llm-tunnel（ssh 轉送到遠端 LLM）、cloudflare、ops（一次性的資料載入）、
 #   monitoring（GlitchTip 錯誤回報，MONITORING=on）。
 # - 主機相關的值（uid、路徑、LLM 主機）都從 .env 帶入，這個檔不寫死。
 name: nccu
@@ -73,16 +73,12 @@ services:
     depends_on:
       nccu-postgres:
         condition: service_healthy
-      nccu-ollama:
-        condition: service_started
-        required: false        # SEARCH_BACKEND=legacy 時沒有 planner profile
     ports:
       - "127.0.0.1:${APP_PORT:-18010}:8000"
     extra_hosts:
       - "host.docker.internal:host-gateway"   # 讓 OPENAI_BASE_URL 能指到主機上的服務
     environment:
       DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@nccu-postgres:5432/academic
-      USE_SQLITE: "false"
       CONTRACT_PATH: /state/contract/contract.yaml
       # Brain Agent：任何 OpenAI 相容端點
       OPENAI_BASE_URL: ${OPENAI_BASE_URL:?OPENAI_BASE_URL 未設定}
@@ -90,21 +86,28 @@ services:
       OPENAI_MODEL: ${OPENAI_MODEL:?OPENAI_MODEL 未設定}
       LANGFUSE_PUBLIC_KEY: ""
       LANGFUSE_SECRET_KEY: ""
-      EMBED_DEVICE: cpu
-      RRF_K: ${RRF_K:-60}
-      RRF_CANDIDATES: ${RRF_CANDIDATES:-50}
-      SEARCH_BACKEND: ${SEARCH_BACKEND:-v4}
-      V4_PLANNER_BASE_URL: ${V4_PLANNER_BASE_URL:-http://nccu-ollama:11434/v1}
-      V4_PLANNER_MODEL: ${V4_PLANNER_MODEL:-gemma4:e4b}
-      V4_PLANNER_API_KEY: ${V4_PLANNER_API_KEY:-ollama-no-auth}
-      V4_DEVICE: ${V4_DEVICE:-auto}
-      V4_RERANK: ${V4_RERANK:-auto}
-      # 韌性（後端 PR #13）：規劃器逾時秒數；GPU 出錯改用 CPU 上的 v5（preload 啟動時就載入 CPU 版 e5，多約 2 GiB RAM）；
+      # 課程檢索（後端 course_search）。舊名稱 V4_*、SEARCH_BACKEND、PLANNER 留在 .env 時 init 會停下；
+      # 這裡也不把它們傳進 app 容器。
+      # 規劃器：外部的 OpenAI 相容端點，只有這一個，沒有備援也沒有關掉的開關；連不上時檢索回忙碌錯誤。
+      # 位址只寫在部署主機的 .env。
+      PLANNER_BASE_URL: ${PLANNER_BASE_URL:?PLANNER_BASE_URL 未設定（規劃器端點，見 .env.example）}
+      PLANNER_MODEL: ${PLANNER_MODEL:?PLANNER_MODEL 未設定}
+      PLANNER_API_KEY: ${PLANNER_API_KEY:-}
+      # 規劃器請求多帶的 JSON 物件；空白 = 後端預設
+      PLANNER_EXTRA: ${PLANNER_EXTRA:-}
+      # 一次呼叫最多等幾秒；同時送出的上限；最多幾個請求同時排隊（超過立刻回忙碌錯誤，0 = 不排隊）；
+      # 排隊最多等幾秒（之後回忙碌錯誤）
+      PLANNER_TIMEOUT: ${PLANNER_TIMEOUT:-15}
+      PLANNER_MAX_CONCURRENT: ${PLANNER_MAX_CONCURRENT:-2}
+      PLANNER_MAX_QUEUE: ${PLANNER_MAX_QUEUE:-20}
+      PLANNER_QUEUE_WAIT: ${PLANNER_QUEUE_WAIT:-15}
+      SEARCH_DEVICE: ${SEARCH_DEVICE:-auto}
+      SEARCH_RERANK: ${SEARCH_RERANK:-auto}
+      # 韌性（後端 PR #13）：GPU 出錯改用 CPU 上的同一套檢索（preload 啟動時就載入 CPU 版 e5，多約 2 GiB RAM）；
       # 同一層連續 N 次執行環境錯誤後冷卻幾秒。
-      V4_PLANNER_TIMEOUT: ${V4_PLANNER_TIMEOUT:-20}
-      V4_CPU_FALLBACK: ${V4_CPU_FALLBACK:-preload}
-      V4_FALLBACK_AFTER: ${V4_FALLBACK_AFTER:-3}
-      V4_FALLBACK_COOLDOWN: ${V4_FALLBACK_COOLDOWN:-300}
+      SEARCH_CPU_FALLBACK: ${SEARCH_CPU_FALLBACK:-preload}
+      SEARCH_FALLBACK_AFTER: ${SEARCH_FALLBACK_AFTER:-3}
+      SEARCH_FALLBACK_COOLDOWN: ${SEARCH_FALLBACK_COOLDOWN:-300}
       AGENT_TIMEOUT_SEC: ${AGENT_TIMEOUT_SEC:-600}
       AGENT_MAX_STEPS: ${AGENT_MAX_STEPS:-8}
       MOODLE_MCP_URL: ${MOODLE_MCP_URL:-}
@@ -174,32 +177,6 @@ services:
       - "127.0.0.1:${WEB_PORT:-18090}:80"
     volumes:
       - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro
-
-  nccu-ollama:
-    # v4 檢索的規劃器（gemma4:e4b）。只接 compose 網路、不開主機埠；app 用 http://nccu-ollama:11434/v1。
-    # KEEP_ALIVE 5m：閒置就把 VRAM 還出去；和別的程式共用 GPU 時被擠，ollama 會把部分層放 CPU（變慢，不 OOM）。
-    image: ollama/ollama:0.32.15@sha256:57d60e686821ea81a7748a3ec8141308c8b8f95b27105713954abf7a6529e700
-    container_name: ${COMPOSE_PROJECT_NAME:-nccu}-ollama
-    profiles: [planner]
-    restart: unless-stopped
-    logging: *logging
-    user: "${HOST_UID:?HOST_UID 未設定}:${HOST_GID:?HOST_GID 未設定}"
-    environment:
-      HOME: /ollama
-      OLLAMA_HOST: 0.0.0.0:11434
-      OLLAMA_MODELS: /ollama/models
-      OLLAMA_KEEP_ALIVE: 5m
-      OLLAMA_CONTEXT_LENGTH: "4096"
-      OLLAMA_NUM_PARALLEL: "1"
-      OLLAMA_MAX_LOADED_MODELS: "1"
-    volumes:
-      - ${OLLAMA_DIR:?OLLAMA_DIR 未設定}:/ollama
-    healthcheck:
-      test: ["CMD", "ollama", "list"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 20s
 
   nccu-llm-tunnel:
     # Brain Agent 的模型在另一台主機的 ollama（只聽它的 127.0.0.1:11436）時，用 ssh -L 轉到這個容器的 :11435。

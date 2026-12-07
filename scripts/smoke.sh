@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # ./deploy.sh smoke [--full]: check the running service.
 #   default: no LLM call. Health and backend, terms, one course card, the Brain Agent
-#            endpoint answers /models, and (v4) nccu-ollama answers.
+#            endpoint and the planner endpoint answer /models.
 #            The app can write its log file; with MONITORING=on, GlitchTip answers and the
 #            app reaches the host in SENTRY_DSN (no event is sent). The GlitchTip checks only
 #            warn: monitoring being down must not fail (or roll back) a deploy of the app.
@@ -43,8 +43,9 @@ check_soft() {
   return 0
 }
 
-_health_backend() {
-  curl -fsS --max-time 10 "$(web_url)/api/health" | grep -q "\"search_backend\": *\"$(search_backend)\""
+# the search engine loaded and the next request has an engine to go to (route gpu or cpu, not unavailable)
+_health_search() {
+  curl -fsS --max-time 10 "$(web_url)/api/health" | grep -Eq '"route": *"(gpu|cpu)"'
 }
 _terms_current() {
   curl -fsS --max-time 10 "$(web_url)/api/terms" | grep -q "\"current\": *\"$(lock_get "$ROOT/data.lock" TERM)\""
@@ -62,11 +63,18 @@ with urllib.request.urlopen(req, timeout=15) as r:
     assert r.status == 200, r.status
 ' >/dev/null 2>&1
 }
+# The planner endpoint answers /models. With several models listed (ollama, LiteLLM), PLANNER_MODEL
+# must be one of them; a single entry is not compared, since llama.cpp server ignores the name.
 _planner() {
   in_app '
-import urllib.request
-with urllib.request.urlopen("http://nccu-ollama:11434/api/version", timeout=10) as r:
-    assert r.status == 200
+import json, os, urllib.request
+base = os.environ["PLANNER_BASE_URL"].rstrip("/")
+key = os.environ.get("PLANNER_API_KEY") or ""
+req = urllib.request.Request(base + "/models", headers={"Authorization": "Bearer " + key} if key else {})
+with urllib.request.urlopen(req, timeout=15) as r:
+    assert r.status == 200, r.status
+    ids = [m.get("id") for m in json.load(r).get("data", [])]
+assert len(ids) <= 1 or os.environ["PLANNER_MODEL"] in ids, ids
 ' >/dev/null 2>&1
 }
 _app_log_file() {
@@ -109,13 +117,11 @@ cmd_smoke() {
     env_int "$key" >/dev/null || { warn "smoke FAIL invalid $key"; return 1; }
   done
   wait_healthy || { warn "smoke FAIL /api/health did not answer 200 in time (SMOKE_HEALTH_TIMEOUT)"; return 1; }
-  check "/api/health search_backend=$(search_backend)" _health_backend || return 1
+  check "/api/health search route gpu or cpu" _health_search || return 1
   check "/api/terms current=$(lock_get "$ROOT/data.lock" TERM)" _terms_current || return 1
   check "/api/courses/<SMOKE_COURSE_ID>" _course_card || return 1
   check "Brain Agent endpoint /models" _llm_endpoint || return 1
-  if [[ "$(search_backend)" == v4 && "$(planner_setting)" == on ]]; then
-    check "nccu-ollama /api/version" _planner || return 1
-  fi
+  check "planner endpoint /models (PLANNER_BASE_URL)" _planner || return 1
   check "app log file state/logs/app/app.jsonl writable" _app_log_file || return 1
   if [[ "$(monitoring_setting)" == on ]]; then
     check_soft "nccu-glitchtip answers" _glitchtip

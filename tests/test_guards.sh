@@ -129,7 +129,7 @@ section "takeover is recorded only after the whole up or update succeeded"
 export ADOPTED_FILE="$STATE_DIR/adopted_containers"
 printf 'COMPOSE_PROJECT_NAME=nccu-test\n' > "$ENV_FILE"
 rm -f "$ADOPTED_FILE" "$UP_LOG"
-r="$(FAKE_WORKDIRS="/srv/old" FAKE_PG_HASH=aaa FAKE_WANT_HASH=aaa TAKEOVER=1 run compose_up nccu-ollama)"
+r="$(FAKE_WORKDIRS="/srv/old" FAKE_PG_HASH=aaa FAKE_WANT_HASH=aaa TAKEOVER=1 run compose_up nccu-web)"
 eq "$(rc_of "$r")" 0 "one compose up inside --takeover (models, data) succeeds"
 eq "$(recorded)" none "but records nothing: the old app and web are still running"
 r="$(FAKE_WORKDIRS="/srv/old" FAKE_PG_HASH=aaa FAKE_WANT_HASH=aaa FAKE_UP_FAIL=1 run takeover_cmd cmd_up)"
@@ -172,7 +172,7 @@ r="$(COMPOSE_PROJECT_NAME=nccu run check_shell_env)"
 eq "$(rc_of "$r")" 1 "exported project name that differs from .env: refused"
 r="$(COMPOSE_PROJECT_NAME=nccu-test run check_shell_env)"
 eq "$(rc_of "$r")" 0 "exported and equal: fine"
-r="$(COMPOSE_PROFILES=planner run check_shell_env)"
+r="$(COMPOSE_PROFILES=llm-tunnel run check_shell_env)"
 eq "$(rc_of "$r")" 1 "exported profiles that differ: refused"
 rm -f "$UP_LOG"
 r="$(COMPOSE_PROJECT_NAME=nccu run compose up -d)"
@@ -202,7 +202,7 @@ eq "$(cat "$RM_LOG" 2>/dev/null)" "rm nccu-test-app:1111111-cpu-000000" "removes
 section "directories the app container reads are readable under umask 077"
 (
   umask 077
-  printf 'HF_CACHE_DIR=./state/hf\nOLLAMA_DIR=./state/ollama\n' > "$ENV_FILE"
+  printf 'HF_CACHE_DIR=./state/hf\n' > "$ENV_FILE"
   mkdir -p "$ROOT/state"; rm -rf "$ROOT/state/contract" "$ROOT/state/hf"
   make_dirs
 )
@@ -215,7 +215,7 @@ eq "$(mode "$ROOT/state/releases")" 700 "release copies owner only"
 section "state/logs/app: the app writes there as the deploy account, nobody else gets in"
 (
   umask 022
-  printf 'HF_CACHE_DIR=./state/hf\nOLLAMA_DIR=./state/ollama\n' > "$ENV_FILE"
+  printf 'HF_CACHE_DIR=./state/hf\n' > "$ENV_FILE"
   rm -rf "$ROOT/state/logs"
   make_dirs
 )
@@ -270,7 +270,7 @@ eq "$(manifest_sha "$TMP/manifest.json" missing.bin)" "" "unknown file: empty"
 section "env_problems: project name and the retired CONTAINER_PREFIX"
 mkdir -p "$ROOT/CourseLangChain" "$ROOT/CourseLangChain-frontend"
 touch "$ROOT/CourseLangChain/Dockerfile" "$ROOT/CourseLangChain-frontend/Dockerfile"
-base='OPENAI_BASE_URL=x\nOPENAI_MODEL=y\nDATA_SOURCE=/d\nHF_CACHE_DIR=/h\nOLLAMA_DIR=/o\n'
+base='OPENAI_BASE_URL=x\nOPENAI_MODEL=y\nPLANNER_BASE_URL=p\nPLANNER_MODEL=q\nDATA_SOURCE=/d\nHF_CACHE_DIR=/h\n'
 printf "${base}COMPOSE_PROJECT_NAME=nccu-test\n" > "$ENV_FILE"
 eq "$(env_problems)" "" "valid settings: no problems"
 printf "${base}COMPOSE_PROJECT_NAME=nccu-test\nCONTAINER_PREFIX=nccu\n" > "$ENV_FILE"
@@ -294,6 +294,33 @@ printf 'COMMIT=%s\nAPP_TAG=aaaaaaa-cpu-000000\nWEB_TAG=bbbbbbb-000000\nRELEASE=r
 r="$(FAKE_IMAGES="" run rollback_to "$STATE_DIR/snap" 0)"
 eq "$(rc_of "$r")" 1 "missing image: refused"
 eq "$(has "$r" "is gone")" yes "says which image is gone"
+
+section "rollback runs the smoke of the version it checked out, in a new process"
+# Two commits whose deploy.sh smoke differ. This process has the current scripts loaded; its
+# cmd_smoke must not be what checks the containers of the older version (review p16, round 2).
+export SMOKE_LOG="$TMP/smoke.log"
+printf '#!/usr/bin/env bash\n[[ "$1" == smoke ]] && echo "old smoke" >> "$SMOKE_LOG"\nexit "${FAKE_OLD_SMOKE_RC:-0}"\n' > "$G/deploy.sh"
+chmod +x "$G/deploy.sh"
+git -C "$G" add deploy.sh && git -C "$G" -c user.name=t -c user.email=t@example.com commit -q -m old
+old_commit="$(git -C "$G" rev-parse HEAD)"
+printf '#!/usr/bin/env bash\n[[ "$1" == smoke ]] && echo "new smoke" >> "$SMOKE_LOG"\nexit 0\n' > "$G/deploy.sh"
+git -C "$G" -c user.name=t -c user.email=t@example.com commit -q -am new
+new_commit="$(git -C "$G" rev-parse HEAD)"
+printf 'COMMIT=%s\nAPP_TAG=aaaaaaa-cpu-000000\nWEB_TAG=bbbbbbb-000000\nRELEASE=r1\nENV_COPY=%s\n' "$old_commit" "$STATE_DIR/env.copy" > "$STATE_DIR/snap_old"
+rollback_old() {   # rollback_old [ENV...]: rollback_to the old commit with this process's cmd_smoke failing loudly
+  ( cmd_smoke() { echo "loaded smoke" >> "$SMOKE_LOG"; return 1; }
+    export FAKE_IMAGES="nccu-test-app:aaaaaaa-cpu-000000 nccu-test-web:bbbbbbb-000000" FAKE_PG_HASH=aaa FAKE_WANT_HASH=aaa
+    for kv in "$@"; do export "${kv?}"; done
+    rollback_to "$STATE_DIR/snap_old" 0 )
+}
+rm -f "$SMOKE_LOG"; git -C "$G" checkout -q --detach "$new_commit"
+r="$(run rollback_old)"
+eq "$(rc_of "$r")|$(git -C "$G" rev-parse HEAD)" "0|$old_commit" "rolled back to the old commit"
+eq "$(cat "$SMOKE_LOG")" "old smoke" "the old version's smoke ran, not the loaded one nor the new one"
+rm -f "$SMOKE_LOG"; git -C "$G" checkout -q --detach "$new_commit"
+r="$(run rollback_old FAKE_OLD_SMOKE_RC=1)"
+eq "$(rc_of "$r")|$(has "$r" "needs a person")|$(cat "$SMOKE_LOG")" "1|yes|old smoke" "the old smoke failing still stops the rollback"
+git -C "$G" checkout -q --detach "$new_commit"
 
 section "mask_url"
 eq "$(mask_url 'https://user:secret@host/r/115?token=abc')" 'https://***@host/r/115?***' "userinfo and query masked"
@@ -337,7 +364,7 @@ printf 'COMPOSE_PROJECT_NAME=nccu-test\nMONITORING=on\nSENTRY_DSN=http://k@nccu-
 smoke_with() {   # smoke_with GLITCHTIP_RC APP_LOG_RC: cmd_smoke with every check stubbed
   local gt_rc="$1" log_rc="$2"
   (
-    wait_healthy() { :; }; _health_backend() { :; }; _terms_current() { :; }; _course_card() { :; }
+    wait_healthy() { :; }; _health_search() { :; }; _terms_current() { :; }; _course_card() { :; }
     _llm_endpoint() { :; }; _planner() { :; }
     _app_log_file() { return "$log_rc"; }; _glitchtip() { return "$gt_rc"; }; _sentry_dsn_host() { return "$gt_rc"; }
     cmd_smoke
@@ -352,13 +379,38 @@ r="$(run smoke_with 0 0)"
 eq "$(rc_of "$r")|$(has "$r" "WARN")" "0|no" "all fine: no warning"
 
 section "env_problems checks every numeric setting"
-printf "${base}COMPOSE_PROJECT_NAME=nccu-test\nWEB_PORT=70000\nPG_PORT=15440\nAGENT_TIMEOUT_SEC=ten\nRRF_K=0\nHOST_UID=abc\nHOST_GID=1000\n" > "$ENV_FILE"
+printf "${base}COMPOSE_PROJECT_NAME=nccu-test\nWEB_PORT=70000\nPG_PORT=15440\nAGENT_TIMEOUT_SEC=ten\nAGENT_MAX_STEPS=0\nHOST_UID=abc\nHOST_GID=1000\n" > "$ENV_FILE"
 probs="$(env_problems)"
 eq "$(grep -c '^WEB_PORT' <<<"$probs")" 1 "WEB_PORT out of range"
 eq "$(grep -c '^AGENT_TIMEOUT_SEC' <<<"$probs")" 1 "AGENT_TIMEOUT_SEC not a number"
-eq "$(grep -c '^RRF_K' <<<"$probs")" 1 "RRF_K zero"
+eq "$(grep -c '^AGENT_MAX_STEPS' <<<"$probs")" 1 "AGENT_MAX_STEPS zero"
 eq "$(grep -c '^HOST_UID' <<<"$probs")" 1 "HOST_UID not a number"
 eq "$(grep -c '^PG_PORT\|^HOST_GID' <<<"$probs")" 0 "valid values pass"
+
+section "env_problems lists settings removed with the old search"
+printf "${base}COMPOSE_PROJECT_NAME=nccu-test\nSEARCH_BACKEND=v4\nV4_DEVICE=cpu\nV4_PLANNER_MODEL=gemma4:e4b\nPLANNER=on\n" > "$ENV_FILE"
+probs="$(env_problems)"
+eq "$(grep -c 'is no longer used' <<<"$probs")" 4 "four old names reported (init stops on any problem)"
+eq "$(grep -c '^PLANNER is no longer used (removed: the planner is always on' <<<"$probs")" 1 "PLANNER switch removed"
+eq "$(grep -c '^V4_DEVICE is no longer used (renamed to SEARCH_DEVICE)' <<<"$probs")" 1 "names the new setting"
+
+section "env_problems: planner numbers and PLANNER_EXTRA"
+pbase="OPENAI_BASE_URL=x\nOPENAI_MODEL=y\nDATA_SOURCE=/d\nHF_CACHE_DIR=/h\nCOMPOSE_PROJECT_NAME=nccu-test\nPLANNER_BASE_URL=p\nPLANNER_MODEL=q\n"
+printf "${pbase}PLANNER_TIMEOUT=8\nPLANNER_QUEUE_WAIT=0\nPLANNER_MAX_CONCURRENT=2\nPLANNER_MAX_QUEUE=0\nPLANNER_EXTRA={\"chat_template_kwargs\": {\"enable_thinking\": false}}\n" > "$ENV_FILE"
+eq "$(env_problems)" "" "valid values (QUEUE_WAIT 0, MAX_QUEUE 0, a JSON object): no problems"
+printf "${pbase}PLANNER_TIMEOUT=0\nPLANNER_QUEUE_WAIT=-1\nPLANNER_MAX_CONCURRENT=0\nPLANNER_MAX_QUEUE=x\nPLANNER_EXTRA=[1]\n" > "$ENV_FILE"
+probs="$(env_problems)"
+for key in PLANNER_TIMEOUT PLANNER_QUEUE_WAIT PLANNER_MAX_CONCURRENT PLANNER_MAX_QUEUE PLANNER_EXTRA; do
+  eq "$(grep -c "^$key must be" <<<"$probs")" 1 "$key out of range or malformed"
+done
+printf "${pbase}PLANNER_TIMEOUT=1.5\nPLANNER_EXTRA={not json\n" > "$ENV_FILE"
+probs="$(env_problems)"
+eq "$(grep -c '^PLANNER_TIMEOUT' <<<"$probs")|$(grep -c '^PLANNER_EXTRA must be a JSON object' <<<"$probs")" "0|1" "1.5 seconds fine; broken JSON reported"
+
+section "env_problems: the planner endpoint is required"
+printf "OPENAI_BASE_URL=x\nOPENAI_MODEL=y\nDATA_SOURCE=/d\nHF_CACHE_DIR=/h\nCOMPOSE_PROJECT_NAME=nccu-test\nPLANNER_BASE_URL=\n" > "$ENV_FILE"
+probs="$(env_problems)"
+eq "$(grep -c '^PLANNER_BASE_URL is empty' <<<"$probs")|$(grep -c '^PLANNER_MODEL is empty' <<<"$probs")" "1|1" "empty endpoint and model reported"
 
 section "takeover record survives deleting the old directory (label through a symlink)"
 mkdir -p "$TMP/disk/old"; ln -s "$TMP/disk" "$TMP/ws"

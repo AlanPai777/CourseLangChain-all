@@ -1,10 +1,7 @@
-# 模型與版本。./deploy.sh models 依 SEARCH_BACKEND 下載需要的，並核對版本。
-# 格式：kind  name  revision-or-id  backend  [need]
-#   backend 是 SEARCH_BACKEND 的值；need=rerank 表示只有實際重排（GPU，或 V4_RERANK=on）時才需要
+# 模型與版本。./deploy.sh models 下載這個 .env 需要的，並核對版本。
+# 格式：kind  name  revision  [need]
+#   need=rerank 表示只有實際重排（GPU，或 SEARCH_RERANK=on）時才需要
 #   hf      HuggingFace 模型，revision 是完整 commit hash（下載到 HF_CACHE_DIR）
-#   ollama  規劃器模型，id 是 `ollama list` 的 ID（拉到 OLLAMA_DIR）；tag 被重新發布時 id 會不同，deploy.sh 會停下
-# ollama 那行只有 PLANNER=on 時才拉。升級：改這裡的 revision 或 id，開 PR。
-hf      BAAI/bge-base-zh-v1.5                    f03589ceff5aac7111bd60cfc7d497ca17ecac65  legacy
-hf      intfloat/multilingual-e5-large-instruct  274baa43b0e13e37fafa6428dbc7938e62e5c439  v4
-hf      Qwen/Qwen3-Reranker-0.6B                 e61197ed45024b0ed8a2d74b80b4d909f1255473  v4  rerank
-ollama  gemma4:e4b                               dc35e8d9c606                              v4
+# 規劃器是外部端點（PLANNER_BASE_URL），不歸這裡管。升級：改這裡的 revision，開 PR。
+hf      intfloat/multilingual-e5-large-instruct  274baa43b0e13e37fafa6428dbc7938e62e5c439
+hf      Qwen/Qwen3-Reranker-0.6B                 e61197ed45024b0ed8a2d74b80b4d909f1255473  rerank

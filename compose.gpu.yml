@@ -7,5 +7,3 @@ services:
       args:
         # uv sync 之後從 PyTorch 的 cu130 index 換成同版號的 CUDA torch（RTX 50 系列是 sm_120，要 CUDA 12.8 以上）
         TORCH_CUDA: cu130
-  nccu-ollama:
-    gpus: all

@@ -31,10 +31,10 @@ vi .env                 # 至少填 DATA_SOURCE、OPENAI_BASE_URL、OPENAI_MODEL
 |---|---|---|
 | init | `.env` 不存在就從 `.env.example` 複製（權限 600）；補 `HOST_UID`、`HOST_GID`；`POSTGRES_PASSWORD` 空白而且資料庫還沒建立時隨機產生 | 只補缺的鍵，不覆寫已有的值 |
 | build | 建 app、web 映像，標籤是 submodule 的 commit 加上 build 設定的短 hash（例如 `nccu-app:4272536-gpu-f44a2c`） | 標籤已存在就跳過 |
-| models | 依 `models.lock` 下載 HuggingFace 模型與規劃器模型，核對版本 | 已有就跳過；版本不符就停下 |
+| models | 依 `models.lock` 下載 HuggingFace 模型（e5、重排），核對版本 | 已有就跳過；版本不符就停下 |
 | data | 依 `data.lock` 核對成品的 sha256，用 ops.deploy 載入資料庫 | 資料庫已是同一版就不匯入 |
 | 啟動 | `docker compose up -d` | 只重建有變的容器 |
-| smoke | 健康檢查、學期、一門課的資料、LLM 端點、規劃器；`up` 另外實際問一題 | |
+| smoke | 健康檢查、學期、一門課的資料、LLM 端點、規劃器端點的 `/models`；`up` 另外實際問一題 | |
 
 完成後服務在 `http://127.0.0.1:18090`（只綁本機）。對外用 Cloudflare Tunnel（見下面的開關），或反向 ssh tunnel 到另一台機器上的 HTTPS 反向代理（見 [mini-tunnel/README.md](mini-tunnel/README.md)）。
 
@@ -56,17 +56,17 @@ scp -r <部署主機>:<放成品的資料夾>/115-1_20261130-1131 /data/nccu-rel
 
 | 變數 | 值 | 效果 |
 |---|---|---|
-| `NCCU_GPU` | `auto`（預設）、`on`、`off` | `on` 時疊上 `compose.gpu.yml`：app 用 CUDA 版 torch，app 與規劃器使用 GPU。`auto` 依 `nvidia-smi` 與 docker 的 nvidia runtime 判斷 |
-| `SEARCH_BACKEND` | `v4`（預設） | v5 檢索（設定名稱沿用 v4）：規劃器、e5 與重排。`legacy` 是舊的 bge 檢索，只當手動回滾開關 |
-| `PLANNER` | `on`（預設）、`off` | on 起 nccu-ollama 跑規劃器；off 不起，v5 改用原句與規則搜尋（記憶體或 VRAM 不夠時） |
-| `V4_DEVICE`、`V4_RERANK` | `auto`（預設） | e5 在 GPU 或 CPU；沒有 GPU 時自動用 CPU、不重排，也不下載重排模型 |
+| `NCCU_GPU` | `auto`（預設）、`on`、`off` | `on` 時疊上 `compose.gpu.yml`：app 用 CUDA 版 torch，e5 與重排使用 GPU。`auto` 依 `nvidia-smi` 與 docker 的 nvidia runtime 判斷 |
+| `PLANNER_BASE_URL`、`PLANNER_MODEL` | 必填 | 規劃器（外部的 OpenAI 相容端點，位址只寫在 `.env`）。沒有備援也沒有開關：連不上時查課回忙碌錯誤，見 [OPERATIONS.md](OPERATIONS.md) 的「檢索」 |
+| `PLANNER_API_KEY`、`PLANNER_EXTRA`、`PLANNER_TIMEOUT`、`PLANNER_MAX_CONCURRENT`、`PLANNER_MAX_QUEUE`、`PLANNER_QUEUE_WAIT` | 見 `.env.example` | 規劃器的金鑰、請求多帶的欄位、逾時與排隊 |
+| `SEARCH_DEVICE`、`SEARCH_RERANK` | `auto`（預設） | e5 在 GPU 或 CPU；沒有 GPU 時自動用 CPU、不重排，也不下載重排模型 |
 | `OPENAI_BASE_URL`、`OPENAI_MODEL`、`OPENAI_API_KEY` | 任何 OpenAI 相容端點 | Brain Agent 用的模型 |
 | `LLM_TUNNEL_TARGET` | `user@host` 或空白 | 有值時起 nccu-llm-tunnel，用 ssh 轉送遠端主機的 ollama，見 [llm-tunnel/README.md](llm-tunnel/README.md) |
 | `CLOUDFLARE_TUNNEL` | `off`（預設）、`on` | 起 Cloudflare Tunnel，要填 `TUNNEL_TOKEN` |
 | `COMPOSE_EXTRA_FILES` | 空白（預設）、`compose.mini-tunnel.yml` | 加上 `compose.mini-tunnel.yml` 時起 nccu-mini-tunnel（反向 ssh tunnel），要填 `MINI_TUNNEL_TARGET`、`MINI_TUNNEL_SSH_PORT`，見 [mini-tunnel/README.md](mini-tunnel/README.md) |
 | `MONITORING` | `off`（預設）、`on` | 起 GlitchTip（錯誤回報與通知信），第一次設定見 [OPERATIONS.md](OPERATIONS.md) 的「錯誤通知」 |
 | `SENTRY_DSN` | GlitchTip 專案的 DSN 或空白 | 有值時 app 把錯誤送到 GlitchTip；空白時不送 |
-| `HF_CACHE_DIR`、`OLLAMA_DIR` | 路徑 | 模型放哪裡；預設在 `state/` 底下 |
+| `HF_CACHE_DIR` | 路徑 | e5 與重排模型放哪裡；預設在 `state/` 底下 |
 
 ## 更新
 

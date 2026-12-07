@@ -122,7 +122,11 @@ rollback_to() {   # rollback_to SNAPSHOT_FILE DATA_IMPORTED
     DATA_CHANGED=1
   fi
   bring_up || die "rollback: docker compose up failed"
-  cmd_smoke || die "smoke still fails after rolling back to ${commit:0:7}; needs a person"
+  # The checked-out version's own smoke, in a new process: this process runs the scripts of the
+  # version it started as, which for a manual rollback is the newer one, and its smoke may not
+  # fit the containers just brought up (e.g. checks a setting the older compose never passes).
+  # The same path for the automatic rollback of a failed update. smoke takes no lock.
+  "$ROOT/deploy.sh" smoke || die "smoke still fails after rolling back to ${commit:0:7}; needs a person"
   log "rolled back to ${commit:0:7}"
 }
 

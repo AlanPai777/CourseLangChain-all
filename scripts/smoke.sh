@@ -63,14 +63,18 @@ with urllib.request.urlopen(req, timeout=15) as r:
     assert r.status == 200, r.status
 ' >/dev/null 2>&1
 }
+# The planner endpoint answers /models. With several models listed (ollama, LiteLLM), PLANNER_MODEL
+# must be one of them; a single entry is not compared, since llama.cpp server ignores the name.
 _planner() {
   in_app '
-import os, urllib.request
+import json, os, urllib.request
 base = os.environ["PLANNER_BASE_URL"].rstrip("/")
 key = os.environ.get("PLANNER_API_KEY") or ""
 req = urllib.request.Request(base + "/models", headers={"Authorization": "Bearer " + key} if key else {})
 with urllib.request.urlopen(req, timeout=15) as r:
     assert r.status == 200, r.status
+    ids = [m.get("id") for m in json.load(r).get("data", [])]
+assert len(ids) <= 1 or os.environ["PLANNER_MODEL"] in ids, ids
 ' >/dev/null 2>&1
 }
 _app_log_file() {

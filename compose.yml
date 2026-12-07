@@ -86,7 +86,8 @@ services:
       OPENAI_MODEL: ${OPENAI_MODEL:?OPENAI_MODEL 未設定}
       LANGFUSE_PUBLIC_KEY: ""
       LANGFUSE_SECRET_KEY: ""
-      # 課程檢索（後端 course_search）。舊名稱 V4_*、SEARCH_BACKEND、PLANNER 後端或 init 會擋下。
+      # 課程檢索（後端 course_search）。舊名稱 V4_*、SEARCH_BACKEND、PLANNER 留在 .env 時 init 會停下；
+      # 這裡也不把它們傳進 app 容器。
       # 規劃器：外部的 OpenAI 相容端點，只有這一個，沒有備援也沒有關掉的開關；連不上時檢索回忙碌錯誤。
       # 位址只寫在部署主機的 .env。
       PLANNER_BASE_URL: ${PLANNER_BASE_URL:?PLANNER_BASE_URL 未設定（規劃器端點，見 .env.example）}

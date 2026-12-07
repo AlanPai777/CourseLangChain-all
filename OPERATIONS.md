@@ -40,7 +40,7 @@ docker logs nccu-llm-tunnel              # 認證失敗、主機金鑰不符
 程式在後端的 course_search：規劃器與規則把句子拆成條件，硬條件過濾後用 e5 向量排序，GPU 上再用 Qwen3-Reranker 重排前 20 名。只有這一種檢索；舊的 bge 檢索（`SEARCH_BACKEND=legacy`）已經移除。
 
 - 規劃器是外部的 OpenAI 相容端點：`.env` 的 `PLANNER_BASE_URL`、`PLANNER_MODEL`（位址只寫在部署主機的 `.env`）。這個 repo 不起規劃器容器，也不管它的模型。
-- **規劃器是必要的依賴，沒有備援，也沒有關掉的開關。** 端點連不上、一次呼叫超過 `PLANNER_TIMEOUT` 秒，或同時送出的請求已滿（`PLANNER_MAX_CONCURRENT`）且排隊超過 `PLANNER_QUEUE_WAIT` 秒，那一題的檢索就回忙碌錯誤（後端的 planner_busy、planner_unavailable），不會改用原句與規則搜尋。規劃器的主機掛掉期間，查課都會失敗；排課表、課程卡片、Moodle 這些不經檢索的功能不受影響。
+- **規劃器是必要的依賴，沒有備援，也沒有關掉的開關。** 端點連不上、一次呼叫超過 `PLANNER_TIMEOUT` 秒，或同時送出的請求已滿（`PLANNER_MAX_CONCURRENT`）而排隊的人數超過 `PLANNER_MAX_QUEUE`、或排隊超過 `PLANNER_QUEUE_WAIT` 秒，那一題的檢索就回忙碌錯誤（後端的 planner_busy、planner_unavailable），不會改用原句與規則搜尋。規劃器的主機掛掉期間，查課都會失敗；排課表、課程卡片、Moodle 這些不經檢索的功能不受影響。
 - e5 與重排在 nccu-app。`SEARCH_DEVICE=auto`：app 啟動時 VRAM 少於 4 GB 就改用 CPU、不重排，直到 app 重啟。e5 加重排約 2.2–2.8 GB VRAM（16 GB 的卡實測）。和主機上其他程式共用 GPU 時，彼此不知道對方用量。
 - GPU 出錯時同一個請求改由 CPU 上的同一套檢索回答（`SEARCH_CPU_FALLBACK`）；兩層都失敗才回 ERROR 給 Brain Agent。
 - `./deploy.sh smoke` 從 nccu-app 容器裡打 `PLANNER_BASE_URL` 的 `/models`；打不到就算失敗（`update` 會自動回滾）。清單裡有不只一個模型時（ollama、LiteLLM 這類端點），`PLANNER_MODEL` 也要在清單裡；只有一個時不比對名稱，因為 llama.cpp server 不看請求裡的模型名稱。nccu-app 在 `nccu_default` 網路（一般 bridge，可以連外）。

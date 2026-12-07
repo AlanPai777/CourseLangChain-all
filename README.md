@@ -58,7 +58,7 @@ scp -r <部署主機>:<放成品的資料夾>/115-1_20261130-1131 /data/nccu-rel
 |---|---|---|
 | `NCCU_GPU` | `auto`（預設）、`on`、`off` | `on` 時疊上 `compose.gpu.yml`：app 用 CUDA 版 torch，e5 與重排使用 GPU。`auto` 依 `nvidia-smi` 與 docker 的 nvidia runtime 判斷 |
 | `PLANNER_BASE_URL`、`PLANNER_MODEL` | 必填 | 規劃器（外部的 OpenAI 相容端點，位址只寫在 `.env`）。沒有備援也沒有開關：連不上時查課回忙碌錯誤，見 [OPERATIONS.md](OPERATIONS.md) 的「檢索」 |
-| `PLANNER_API_KEY`、`PLANNER_EXTRA`、`PLANNER_TIMEOUT`、`PLANNER_MAX_CONCURRENT`、`PLANNER_QUEUE_WAIT` | 見 `.env.example` | 規劃器的金鑰、請求多帶的欄位、逾時與排隊 |
+| `PLANNER_API_KEY`、`PLANNER_EXTRA`、`PLANNER_TIMEOUT`、`PLANNER_MAX_CONCURRENT`、`PLANNER_MAX_QUEUE`、`PLANNER_QUEUE_WAIT` | 見 `.env.example` | 規劃器的金鑰、請求多帶的欄位、逾時與排隊 |
 | `SEARCH_DEVICE`、`SEARCH_RERANK` | `auto`（預設） | e5 在 GPU 或 CPU；沒有 GPU 時自動用 CPU、不重排，也不下載重排模型 |
 | `OPENAI_BASE_URL`、`OPENAI_MODEL`、`OPENAI_API_KEY` | 任何 OpenAI 相容端點 | Brain Agent 用的模型 |
 | `LLM_TUNNEL_TARGET` | `user@host` 或空白 | 有值時起 nccu-llm-tunnel，用 ssh 轉送遠端主機的 ollama，見 [llm-tunnel/README.md](llm-tunnel/README.md) |

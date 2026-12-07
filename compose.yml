@@ -95,9 +95,11 @@ services:
       PLANNER_API_KEY: ${PLANNER_API_KEY:-}
       # 規劃器請求多帶的 JSON 物件；空白 = 後端預設
       PLANNER_EXTRA: ${PLANNER_EXTRA:-}
-      # 一次呼叫最多等幾秒；同時送出的上限；滿載時排隊最多等幾秒（之後回忙碌錯誤）
+      # 一次呼叫最多等幾秒；同時送出的上限；最多幾個請求同時排隊（超過立刻回忙碌錯誤，0 = 不排隊）；
+      # 排隊最多等幾秒（之後回忙碌錯誤）
       PLANNER_TIMEOUT: ${PLANNER_TIMEOUT:-15}
       PLANNER_MAX_CONCURRENT: ${PLANNER_MAX_CONCURRENT:-2}
+      PLANNER_MAX_QUEUE: ${PLANNER_MAX_QUEUE:-20}
       PLANNER_QUEUE_WAIT: ${PLANNER_QUEUE_WAIT:-15}
       SEARCH_DEVICE: ${SEARCH_DEVICE:-auto}
       SEARCH_RERANK: ${SEARCH_RERANK:-auto}

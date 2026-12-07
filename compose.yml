@@ -107,7 +107,6 @@ services:
       V4_FALLBACK_COOLDOWN: ${V4_FALLBACK_COOLDOWN:-300}
       AGENT_TIMEOUT_SEC: ${AGENT_TIMEOUT_SEC:-600}
       AGENT_MAX_STEPS: ${AGENT_MAX_STEPS:-8}
-      CAMPUS_WEB_MCP_URL: ${CAMPUS_WEB_MCP_URL:-}
       MOODLE_MCP_URL: ${MOODLE_MCP_URL:-}
       # Moodle MCP 工具的白名單（逗號分隔）；空白就用後端 tools/mcp_tools.py 的預設名單（只有唯讀工具）
       MOODLE_TOOL_ALLOWLIST: ${MOODLE_TOOL_ALLOWLIST:-}

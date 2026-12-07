@@ -26,6 +26,8 @@
 
 ## 第一次設定
 
+在 `.env` 啟用之前先做完這一節。兩個 bind mount 設了 `create_host_path: false`，檔案不在時容器建不起來，`./deploy.sh up`、`update` 也會跟著失敗。
+
 ```bash
 cd <部署目錄>/mini-tunnel
 ssh-keygen -t ed25519 -N '' -C nccu-mini-tunnel -f svc_ed25519

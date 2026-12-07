@@ -33,9 +33,21 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+    # 長語法、create_host_path: false：檔案還沒放時直接報錯，不讓 docker 以 root 在 checkout 裡
+    # 建出同名的空目錄（部署帳號沒有 sudo 刪不掉，ssh-keygen 也會因此失敗）
     volumes:
-      - ./mini-tunnel/svc_ed25519:/keys/svc_ed25519:ro
-      - ./mini-tunnel/known_hosts:/keys/known_hosts:ro
+      - type: bind
+        source: ./mini-tunnel/svc_ed25519
+        target: /keys/svc_ed25519
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./mini-tunnel/known_hosts
+        target: /keys/known_hosts
+        read_only: true
+        bind:
+          create_host_path: false
     healthcheck:
       test: ["CMD", "/usr/local/bin/healthcheck.sh"]
       interval: 60s

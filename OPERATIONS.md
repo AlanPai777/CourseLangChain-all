@@ -84,7 +84,7 @@ deploy.sh 每次啟動容器前會檢查下面兩件事，不符合就停下，�
 
 | 檢查 | 什麼時候會擋 | 要繼續時 |
 |---|---|---|
-| 同一個 compose 專案（`COMPOSE_PROJECT_NAME`）已經有容器，而且是從另一個目錄起的 | 在同一台主機起第二組卻沒改專案名；或把部署從舊目錄搬到新目錄 | 第二組：改 `COMPOSE_PROJECT_NAME`。搬目錄：確認舊目錄不再使用後 `./deploy.sh --takeover up`。`up` 或 `update` 整個成功（含 smoke）後，身上仍是舊目錄標籤的容器（沒有重建的資料庫）會以容器 ID 記在 `state/adopted_containers`（600），之後的指令不必再加旗標，刪掉舊目錄也不影響。紀錄綁的是容器不是目錄：舊目錄之後再起的容器（例如切換回滾時）ID 不同，仍然會被擋；第三個目錄也會被擋 |
+| 同一個 compose 專案（`COMPOSE_PROJECT_NAME`）已經有容器，而且是從另一個目錄起的 | 在同一台主機起第二組卻沒改專案名；或把部署從舊目錄搬到新目錄 | 第二組：改 `COMPOSE_PROJECT_NAME`，並清空 `COMPOSE_EXTRA_FILES` 與 `MINI_*`（見「對外入口」）。搬目錄：先在新目錄設好對外入口（若有啟用），再確認舊目錄不再使用後 `./deploy.sh --takeover up`。`up` 或 `update` 整個成功（含 smoke）後，身上仍是舊目錄標籤的容器（沒有重建的資料庫）會以容器 ID 記在 `state/adopted_containers`（600），之後的指令不必再加旗標，刪掉舊目錄也不影響。紀錄綁的是容器不是目錄：舊目錄之後再起的容器（例如切換回滾時）ID 不同，仍然會被擋；第三個目錄也會被擋 |
 | nccu-postgres 的 compose 設定 hash 和執行中的容器不同，up 會重建它 | 改了 paradedb 的 digest、`POSTGRES_PASSWORD`、`PG_PORT` 等 | 先備份（`docker exec <專案>-postgres pg_dump -U postgres -Fc academic > 備份檔`），再 `./deploy.sh --recreate-db up`；資料 volume 保留 |
 
 `./deploy.sh check` 只跑這兩項檢查並回報，不啟動任何東西。
@@ -123,6 +123,10 @@ Cloudflare Tunnel 要用 `.env` 的 `CLOUDFLARE_TUNNEL=on` 開，不要手動 `d
 - `rollback` 回到啟用之前的快照時，那份 `.env` 的 `COMPOSE_FILE` 沒有這個檔，`--remove-orphans` 會刪掉容器，對外入口跟著關掉。要再開就照上表啟用。
 - 回到還沒有 `compose.mini-tunnel.yml` 的 commit 時，`.env` 的 `COMPOSE_EXTRA_FILES` 要先拿掉這個檔，否則 init 找不到檔案會停下。所以第一次啟用時，先用一般的 update 部署含這個檔的版本，成功之後才改 `.env`，`last_good` 就不會帶著這個設定。
 - 手動下 `docker compose` 時不要加 `-f compose.yml`：沒帶這個檔又加 `--remove-orphans` 會刪掉它。不加 `-f` 時用的是 `.env` 的 `COMPOSE_FILE`。
+- 啟用前要先放好 `mini-tunnel/svc_ed25519` 與 `known_hosts`。兩個 bind mount 設了 `create_host_path: false`：檔案不在時容器建不起來，連帶 `./deploy.sh up`、`update` 的 compose up 失敗（update 會自動回滾），但不會在 checkout 裡留下 root 擁有的空目錄。
+- 代理那端的 28090 同一時間只能有一條 tunnel。兩條都連上時，後連的 `-R` 失敗並一直重試；先連的那條一斷，流量就改接到後連的那組。所以：
+  - 搬部署目錄（`--takeover`）時，新目錄要在 takeover 之前就把這個檔、`MINI_*` 與 `mini-tunnel/` 的金鑰都設好；否則 takeover 的 `--remove-orphans` 會刪掉舊目錄的 tunnel，對外入口中斷。
+  - 同一台或另一台主機的第二組（測試、審查；包括用 `init --import` 從正式 `.env` 複製設定的）一律清空 `COMPOSE_EXTRA_FILES` 與 `MINI_*`，也不要複製 `mini-tunnel/` 的金鑰，免得對外流量接到測試環境。
 
 `SMOKE_HEALTH_TIMEOUT`（預設 300 秒）：smoke 等 `/api/health` 的時間。GPU 版啟動要載入 e5、重排與 CPU 備援。
 

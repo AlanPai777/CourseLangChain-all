@@ -133,6 +133,6 @@ HOST_DENYLIST="..." bash scripts/check-public.sh --history
 | `compose.yml`、`compose.gpu.yml` | 服務定義；GPU override |
 | `.env.example` | 所有設定與說明 |
 | `models.lock`、`data.lock` | 模型版本、資料成品版本 |
-| `gateway/nginx.conf` | 掛進 nccu-web：`/api/` 轉 nccu-app，SSE 不緩衝 |
+| `gateway/nginx.conf` | 掛進 nccu-web：`/api/` 轉 nccu-app，SSE 不緩衝；`/assistant-api/` 在 AI 助手部署前固定回 503 的 JSON；其他路徑回前端的 index.html |
 | `llm-tunnel/` | ssh 轉送的映像與說明 |
 | `state/` | 不進 git：線上 contract、資料暫存、部署紀錄、app 的 log 檔、預設的模型目錄 |

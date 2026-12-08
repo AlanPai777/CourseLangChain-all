@@ -1,0 +1,64 @@
+# 自動更新 submodule 指標：CourseLangChain、CourseLangChain-frontend 的 main 有新 commit 時，
+# 把 auto/bump 分支重建在 main 上、開（或更新）一個 PR、打開 auto-merge。CI 全綠就自動合併，
+# 部署主機的 scripts/cd.sh 再把 main 部署上線。說明見 OPERATIONS.md「自動部署」。
+#
+# 開關是 repo 變數 CD_BUMP：不是 on 時排程不做事，手動觸發（workflow_dispatch）仍可用，
+# 方便先用 dry_run 看它會做什麼。要把某個 submodule 刻意留在舊 commit 時，先把 CD_BUMP 關掉。
+# 身分是 GitHub App（變數 BUMP_APP_CLIENT_ID、secret BUMP_APP_PRIVATE_KEY）：GITHUB_TOKEN 開的
+# PR 不會觸發 CI。App 只要 Contents、Pull requests 的讀寫。
+name: bump
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 只印出會做什麼，不推分支、不開 PR
+        type: boolean
+        default: true
+      auto_merge:
+        description: 打開 auto-merge
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bump
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    if: vars.CD_BUMP == 'on' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc  # v3.4.0
+        with:
+          client-id: ${{ vars.BUMP_APP_CLIENT_ID }}
+          private-key: ${{ secrets.BUMP_APP_PRIVATE_KEY }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          token: ${{ steps.app.outputs.token }}
+          fetch-depth: 0
+      - name: author
+        id: author
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          SLUG: ${{ steps.app.outputs.app-slug }}
+        run: |
+          id="$(gh api "users/${SLUG}[bot]" --jq .id)"
+          echo "name=${SLUG}[bot]" >> "$GITHUB_OUTPUT"
+          echo "email=${id}+${SLUG}[bot]@users.noreply.github.com" >> "$GITHUB_OUTPUT"
+      - name: bump
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          GIT_NAME: ${{ steps.author.outputs.name }}
+          GIT_EMAIL: ${{ steps.author.outputs.email }}
+          BUMP_ASSIGNEE: ${{ vars.BUMP_ASSIGNEE }}
+          # the schedule has no inputs: a scheduled run is a real one
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
+          AUTO_MERGE: ${{ github.event_name == 'workflow_dispatch' && inputs.auto_merge || 'true' }}
+        run: bash scripts/bump.sh

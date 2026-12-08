@@ -1,4 +1,5 @@
-# 每個 PR（包括 Dependabot 開的 submodule 更新）與 main 都跑。
+# 每個 PR（包括 bump.yml 開的 submodule 更新）與 main 都跑。job 名稱是 main 的 ruleset 與部署主機
+# （scripts/cd.sh 的 CD_REQUIRED_CHECKS）要求的檢查名稱，改名要一起改。
 # 沒有資料成品（成品不公開），所以不跑端到端；那一段在部署主機上由 ./deploy.sh smoke 負責。
 name: CI
 on:
@@ -9,6 +10,13 @@ on:
 
 permissions:
   contents: read
+
+# A newer push to the same PR cancels the older run (auto/bump is force-pushed). Every other
+# run has a group of its own: the deploy host reads the checks of each main commit, and a
+# shared group would cancel a queued main run.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   public-scan:
@@ -47,6 +55,8 @@ jobs:
         run: |
           bash tests/test_lib.sh
           bash tests/test_guards.sh
+          bash tests/test_cd.sh
+          bash tests/test_bump.sh
 
   compose-config:
     # 每種機器組合都要能產生合法的 compose 設定。

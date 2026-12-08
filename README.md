@@ -45,7 +45,7 @@ vi .env                 # 至少填 DATA_SOURCE、OPENAI_BASE_URL、OPENAI_MODEL
 取得方式：向專案管理者索取，或從現有的部署主機複製，例如
 
 ```bash
-scp -r <部署主機>:<放成品的資料夾>/115-1_20261130-1131 /data/nccu-releases/
+scp -r <部署主機>:<放成品的資料夾>/115-1_20261208-1050 /data/nccu-releases/
 ```
 
 `.env` 的 `DATA_SOURCE` 指向放成品的資料夾（上例是 `/data/nccu-releases`），底下要有 `data.lock` 指定的 `<RELEASE>/manifest.json`。也可以是 https 網址，結構相同。`./deploy.sh data` 會先比對 `manifest.json` 的 sha256 與 `data.lock`，不符就停下。

@@ -7,8 +7,9 @@
 #   3. runs the new version's own steps in a new process (./deploy.sh _apply): init, build
 #      what is missing, models, data, compose up, smoke. The steps come from the new
 #      checkout, so a change to deploy.sh itself takes effect in the same update.
-#   4. on any failure goes back with the old code: the snapshot's .env and commit, the
-#      previous images (no rebuild), and the previous data release if one was switched in.
+#   4. on any failure goes back: first the previous data release if one was switched in
+#      (with the code and image that are current, see rollback_to), then the snapshot's .env
+#      and commit with the previous images (no rebuild).
 
 LAST_GOOD="$STATE_DIR/last_good"     # the deploy before the current one (for rollback)
 CURRENT="$STATE_DIR/current"         # the deploy that is live now
@@ -104,13 +105,17 @@ rollback_to() {   # rollback_to SNAPSHOT_FILE DATA_IMPORTED
   commit="$(lock_get "$snap" COMMIT)"; env_copy="$(lock_get "$snap" ENV_COPY)"
   want_rel="$(lock_get "$snap" RELEASE)"
   warn "rolling back to ${commit:0:7}"
+  # everything the code step needs, checked before the data is touched
   [[ -f "$env_copy" ]] || die "rollback: the snapshot's .env copy $env_copy is missing"
-  checkout "$commit" || die "rollback: cannot check out ${commit:0:7} with its submodules; needs a person"
-  (umask 077 && cp "$env_copy" "$ENV_FILE") || die "rollback: cannot restore .env"
+  git -C "$ROOT" cat-file -e "$commit^{commit}" 2>/dev/null ||
+    die "rollback: commit ${commit:0:7} is not in this checkout; nothing changed"
   for tag in "$(image_ref app "$(lock_get "$snap" APP_TAG)")" "$(image_ref web "$(lock_get "$snap" WEB_TAG)")"; do
-    image_exists "$tag" || die "rollback: image $tag is gone (pruned?); run ./deploy.sh build, then ./deploy.sh up"
+    image_exists "$tag" || die "rollback: image $tag is gone (pruned?); nothing changed. Check out ${commit:0:7} and ./deploy.sh build first"
   done
   DATA_CHANGED=0
+  # The data goes back while the checkout, .env and so the nccu-ops image are still the current
+  # ones. ops.deploy runs with the live contract.yaml, and an older image stops at import when that
+  # file belongs to a newer data release; the current code can always read it.
   if [[ "$data_imported" == 1 ]]; then
     warn "rolling the database back to the previous release"
     run_ops "" rollback || die "rollback: ops.deploy rollback failed; check ./deploy.sh status"
@@ -121,6 +126,8 @@ rollback_to() {   # rollback_to SNAPSHOT_FILE DATA_IMPORTED
     fi
     DATA_CHANGED=1
   fi
+  checkout "$commit" || die "rollback: cannot check out ${commit:0:7} with its submodules; needs a person"
+  (umask 077 && cp "$env_copy" "$ENV_FILE") || die "rollback: cannot restore .env"
   bring_up || die "rollback: docker compose up failed"
   # The checked-out version's own smoke, in a new process: this process runs the scripts of the
   # version it started as, which for a manual rollback is the newer one, and its smoke may not

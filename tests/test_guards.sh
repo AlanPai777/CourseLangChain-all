@@ -322,6 +322,36 @@ r="$(run rollback_old FAKE_OLD_SMOKE_RC=1)"
 eq "$(rc_of "$r")|$(has "$r" "needs a person")|$(cat "$SMOKE_LOG")" "1|yes|old smoke" "the old smoke failing still stops the rollback"
 git -C "$G" checkout -q --detach "$new_commit"
 
+section "rollback rolls the data back with the current code and image, before leaving them"
+# The previous image cannot read the live contract of a newer release (it stops at import), so
+# ops.deploy rollback has to run while the checkout and .env are still the current ones.
+export OPS_LOG="$TMP/ops.log"
+printf 'COMPOSE_PROJECT_NAME=nccu-test\nAPP_TAG=aaaaaaa-cpu-000000\nWEB_TAG=bbbbbbb-000000\n' > "$STATE_DIR/env.old"
+printf 'COMMIT=%s\nAPP_TAG=aaaaaaa-cpu-000000\nWEB_TAG=bbbbbbb-000000\nRELEASE=r1\nENV_COPY=%s\n' "$old_commit" "$STATE_DIR/env.old" > "$STATE_DIR/snap_data"
+printf 'COMMIT=%s\nAPP_TAG=aaaaaaa-cpu-000000\nWEB_TAG=bbbbbbb-000000\nRELEASE=r1\nENV_COPY=%s\n' 0123456789abcdef "$STATE_DIR/env.old" > "$STATE_DIR/snap_nocommit"
+rollback_data() {   # rollback_data SNAPSHOT [ENV...]
+  local snap="$1"; shift
+  ( run_ops() { echo "ops $2 head=$(git -C "$G" rev-parse HEAD) app=$(env_get APP_TAG)" >> "$OPS_LOG"; return "${FAKE_OPS_RC:-0}"; }
+    db_release() { echo r1; }
+    export FAKE_IMAGES="nccu-test-app:aaaaaaa-cpu-000000 nccu-test-web:bbbbbbb-000000" FAKE_PG_HASH=aaa FAKE_WANT_HASH=aaa
+    for kv in "$@"; do export "${kv?}"; done
+    rollback_to "$STATE_DIR/$snap" 1 )
+}
+current_again() {
+  git -C "$G" checkout -q --detach "$new_commit"; rm -f "$OPS_LOG" "$SMOKE_LOG"
+  printf 'COMPOSE_PROJECT_NAME=nccu-test\nAPP_TAG=9999999-cpu-000000\n' > "$ENV_FILE"
+}
+current_again; r="$(run rollback_data snap_data)"
+eq "$(rc_of "$r")|$(cat "$OPS_LOG")" "0|ops rollback head=$new_commit app=9999999-cpu-000000" "data rolled back by the current code and image"
+eq "$(git -C "$G" rev-parse HEAD)|$(env_get APP_TAG)" "$old_commit|aaaaaaa-cpu-000000" "then the old code and .env"
+current_again; r="$(run rollback_data snap_data FAKE_OPS_RC=1)"
+eq "$(rc_of "$r")|$(git -C "$G" rev-parse HEAD)|$(env_get APP_TAG)" "1|$new_commit|9999999-cpu-000000" "data rollback fails: code and .env untouched"
+current_again; r="$(run rollback_data snap_data FAKE_IMAGES=)"
+eq "$(rc_of "$r")|$(test -e "$OPS_LOG" && echo ran || echo not-run)" "1|not-run" "old image gone: refused before touching the data"
+current_again; r="$(run rollback_data snap_nocommit)"
+eq "$(rc_of "$r")|$(test -e "$OPS_LOG" && echo ran || echo not-run)" "1|not-run" "old commit missing: refused before touching the data"
+current_again
+
 section "mask_url"
 eq "$(mask_url 'https://user:secret@host/r/115?token=abc')" 'https://***@host/r/115?***' "userinfo and query masked"
 eq "$(mask_url 'https://host/r/115')" 'https://host/r/115' "plain URL unchanged"

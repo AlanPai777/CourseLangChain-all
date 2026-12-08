@@ -17,7 +17,7 @@
 # Settings (.env, all optional): CD_BRANCH (main), CD_MIN_FREE_GB (40), CD_IDLE_MINUTES (5),
 # CD_MAX_DEFER_MINUTES (30), CD_EXTERNAL_RETRY ("1h 4h 12h"), CD_HALT_REMIND_HOURS (6),
 # CD_NOTIFY (email|file|off), CD_CI_GATE (on; off only for a rehearsal whose origin is not
-# GitHub), CD_REQUIRED_CHECKS, CD_DISK_PATHS.
+# GitHub), CD_REQUIRED_CHECKS, CD_DISK_PATHS, CD_UPDATE_TIMEOUT (4h), CD_LOCK_WARN_HOURS (3).
 set -euo pipefail
 shopt -s inherit_errexit
 
@@ -126,8 +126,26 @@ lock_state() {
   fi
   pid="$(lock_get "$owner" PID)"; boot="$(lock_get "$owner" BOOT)"
   if [[ "$boot" != "$(boot_id)" ]]; then echo "stale:state/.lock was taken before the host rebooted ($(lock_get "$owner" CMD)); that deploy never finished"
-  elif kill -0 "$pid" 2>/dev/null; then echo busy
-  else echo "stale:state/.lock belongs to pid $pid ($(lock_get "$owner" CMD)), which is gone; that deploy never finished"; fi
+  elif ! kill -0 "$pid" 2>/dev/null; then echo "stale:state/.lock belongs to pid $pid ($(lock_get "$owner" CMD)), which is gone; that deploy never finished"
+  elif [[ -r "/proc/$pid/cmdline" ]] && ! tr '\0' ' ' < "/proc/$pid/cmdline" | grep -q 'deploy\.sh'; then
+    echo "stale:state/.lock names pid $pid, which is now another program; that deploy never finished"
+  else echo busy; fi
+}
+
+# warn_long_lock: a deploy.sh that holds the lock for more than CD_LOCK_WARN_HOURS hours is
+# probably stuck; mail once per lock (CD keeps waiting, a person decides).
+warn_long_lock() {
+  local owner="$STATE_DIR/.lock/owner" started hours
+  [[ -f "$owner" ]] || return 0
+  started="$(lock_get "$owner" STARTED)"
+  [[ "$started" =~ ^[0-9]+$ ]] || return 0
+  hours="$(num_setting CD_LOCK_WARN_HOURS 3)"
+  (( $(now) - started > hours * 3600 )) || return 0
+  if once "lock:$started"; then
+    notify "[$(project_name) CD] deploy.sh 已經跑了超過 $hours 小時" \
+      "state/.lock 從 $(date -d "@$started" '+%Y/%m/%d %H:%M' 2>/dev/null || echo "$started") 起被 ./deploy.sh $(lock_get "$owner" CMD)（pid $(lock_get "$owner" PID)）持有，CD 一直在等。
+看 tail -n 50 state/deploy.log 判斷它是不是卡住。確定沒在跑之後：rm -rf state/.lock，再 ./deploy.sh status。"
+  fi
 }
 
 fetch_main() {
@@ -332,7 +350,8 @@ deploy() {
   rm -f "$CD_DIR/defer"
   cdlog "deploying $(short "$target") (from $(short "$from"))"
   (umask 077 && : > "$out")
-  "$DEPLOY" update "$target" > "$out" 2>&1 9>&- || rc=$?
+  # a generous cap: a stuck update must not keep CD silent forever (124: timed out)
+  run_timeout "$(dur_seconds "$(setting CD_UPDATE_TIMEOUT 4h)")s" "$DEPLOY" update "$target" > "$out" 2>&1 9>&- || rc=$?
   cdlog "./deploy.sh update $(short "$target") exited $rc"
   echo "$(date '+%Y/%m/%d %H:%M:%S') $(short "$target") exit $rc" > "$CD_DIR/last"
   case "$rc" in
@@ -344,7 +363,15 @@ deploy() {
 
 這個 commit 不會再試。修好後合併新的 commit，或 scripts/cd.sh retry $(short "$target")" ;;
     "$EXIT_ROLLED_BACK") on_rolled_back "$from" "$target" "$out" ;;
-    *) halt "部署 $(short "$target") 失敗，自動回滾沒有完成（exit $rc）" "$(error_lines "$out")" ;;
+    "$EXIT_HOST") halt "部署 $(short "$target") 前停下，線上沒有變動：主機需要人處理（exit $rc）" "$(error_lines "$out")
+例如 checkout 有本機修改。這個 commit 沒有被跳過，resume 之後會再試。" ;;
+    *)
+      # the commit stays skipped after resume: deploying it again is a decision (retry)
+      add_skip "$target" "rollback-failed"
+      local why="自動回滾沒有完成"
+      [[ "$rc" == 124 ]] && why="超過 CD_UPDATE_TIMEOUT 被中止，線上狀態不確定"
+      halt "部署 $(short "$target") 失敗，$why（exit $rc）" "$(error_lines "$out")
+$(short "$target") 已加入跳過清單，resume 之後不會自動再部署；要再試：scripts/cd.sh retry $(short "$target")" ;;
   esac
 }
 
@@ -389,8 +416,11 @@ cmd_tick() {
   [[ -f "$STATE_DIR/current" ]] || { cdlog "no state/current yet: the first ./deploy.sh up has not finished"; return 0; }
   lock="$(lock_state)"
   case "$lock" in
-    busy) cdlog "deploy.sh is running; skipping this tick"; return 0 ;;
-    stale:*) halt "${lock#stale:}"; return 0 ;;
+    busy) cdlog "deploy.sh is running; skipping this tick"; warn_long_lock; return 0 ;;
+    stale:*)
+      halt "${lock#stale:}" "先確認沒有 deploy.sh 在跑（ps -ef | grep deploy.sh），再刪掉殘留的鎖：rm -rf state/.lock
+那次部署中斷在哪一步不確定，刪鎖之後一定要看 ./deploy.sh status 與 state/deploy.log，必要時手動 ./deploy.sh update 或 rollback。"
+      return 0 ;;
   esac
   fetch_main || return 0
   target="$(git -C "$ROOT" rev-parse "origin/$(setting CD_BRANCH main)")"

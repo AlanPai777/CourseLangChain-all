@@ -14,8 +14,19 @@ OUTBOX_MAX=50     # oldest messages are dropped beyond this many unsent ones
 
 notify_mode() { local v; v="$(env_get CD_NOTIFY)"; echo "${v:-email}"; }
 
-# url_decode STRING: %XX escapes (the README writes the @ of a Gmail account as %40)
-url_decode() { local s="${1//+/ }"; printf '%b' "${s//%/\\x}"; }
+# url_decode STRING: only %XX escapes (the README writes the @ of a Gmail account as %40);
+# every other character, a backslash included, is kept as it is
+url_decode() {
+  local s="$1" out="" c
+  while [[ -n "$s" ]]; do
+    if [[ "$s" =~ ^%([0-9A-Fa-f]{2}) ]]; then
+      printf -v c "\\x${BASH_REMATCH[1]}"; out+="$c"; s="${s:3}"
+    else
+      out+="${s:0:1}"; s="${s:1}"
+    fi
+  done
+  printf '%s' "$out"
+}
 
 # smtp_parts URL -> "CURL_URL<TAB>USER<TAB>PASSWORD" for smtp+tls:// (STARTTLS) or
 # smtp+ssl:// (implicit TLS). Plain smtp:// is refused: the password would cross in clear.
@@ -84,14 +95,13 @@ outbox_flush() {
 
 # send_mail FILE (first line subject, the rest body) -> 0 when the SMTP server took it
 send_mail() {
-  local file="$1" url parts curl_url user pass from to rcpt msg rc=0 args=()
+  local file="$1" url parts curl_url user pass from to rcpt msg rc=0 tls=()
   url="$(env_get GLITCHTIP_EMAIL_URL)"; to="$(env_get ALERT_EMAIL_TO)"
   [[ -n "$url" && -n "$to" ]] || { warn "notify: GLITCHTIP_EMAIL_URL or ALERT_EMAIL_TO is empty in .env"; return 1; }
   parts="$(smtp_parts "$url")" || { warn "notify: GLITCHTIP_EMAIL_URL must be smtp+tls:// or smtp+ssl:// with user:password@host:port"; return 1; }
   IFS=$'\t' read -r curl_url user pass <<<"$parts"
   from="$(env_get GLITCHTIP_FROM_EMAIL)"; from="${from:-$user}"
   IFS=, read -r -a rcpt <<<"${to// /}"
-  for to in "${rcpt[@]}"; do args+=(--mail-rcpt "$to"); done
   msg="$(mktemp "$CD_DIR/mail.XXXXXX")"
   {
     printf 'From: %s\r\nTo: %s\r\nSubject: %s\r\n' "$from" "$(IFS=,; echo "${rcpt[*]}")" "$(mime_subject "$(head -n 1 "$file")")"
@@ -99,13 +109,22 @@ send_mail() {
       "$(LC_ALL=C date '+%a, %d %b %Y %H:%M:%S %z')"
     tail -n +2 "$file" | sed 's/$/\r/'
   } > "$msg"
-  [[ "$curl_url" == smtp://* ]] && args+=(--ssl-reqd)
-  # the credentials reach curl through a config read from a pipe, never on its command line
-  curl -sS --max-time 60 --url "$curl_url" "${args[@]}" --mail-from "$from" --upload-file "$msg" \
-    -K <(printf 'user = "%s:%s"\n' "$(curl_quote "$user")" "$(curl_quote "$pass")") >/dev/null || rc=$?
+  [[ "$curl_url" == smtp://* ]] && tls=(--ssl-reqd)
+  # credentials and addresses reach curl through a config read from a pipe, never on its
+  # command line (ps shows the command line to every user of the host)
+  curl -sS --max-time 60 --url "$curl_url" ${tls[@]+"${tls[@]}"} --upload-file "$msg" \
+    -K <(smtp_config "$user" "$pass" "$from" "${rcpt[@]}") >/dev/null || rc=$?
   rm -f "$msg"
   [[ $rc == 0 ]] || warn "notify: SMTP send failed (curl exit $rc)"
   return "$rc"
+}
+
+# smtp_config USER PASSWORD FROM RCPT...: the curl config lines for one message
+smtp_config() {
+  local user="$1" pass="$2" from="$3" r
+  shift 3
+  printf 'user = "%s:%s"\nmail-from = "%s"\n' "$(curl_quote "$user")" "$(curl_quote "$pass")" "$(curl_quote "$from")"
+  for r in "$@"; do printf 'mail-rcpt = "%s"\n' "$(curl_quote "$r")"; done
 }
 
 # curl_quote: escape \ and " for a double-quoted value in a curl config

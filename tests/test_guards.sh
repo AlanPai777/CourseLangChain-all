@@ -598,6 +598,14 @@ eq "$(update_rc FAKE_OLD_SMOKE_RC=1)" "$EXIT_ROLLED_BACK" "_apply fails, rollbac
 eq "$(update_rc FAKE_OLD_SMOKE_RC=1 FAKE_RB=stop)" "$EXIT_NEEDS_PERSON" "_apply fails, rollback stops: EXIT_NEEDS_PERSON"
 r="$( ( require_clean() { :; }; snapshot() { printf 'COMMIT=x\n' > "$1"; }; cmd_update 0123456789abcdef ) 2>&1)"; rc=$?
 eq "$rc|$(has "0|$r" "unknown ref")" "$EXIT_UNCHANGED|yes" "unknown ref: EXIT_UNCHANGED"
+git -C "$G" remote set-url origin "$TMP/nowhere.git"
+r="$( ( require_clean() { :; }; snapshot() { printf 'COMMIT=x\n' > "$1"; }; cmd_update "$old_commit" ) 2>&1)"; rc=$?
+eq "$rc|$(has "0|$r" "git fetch failed")" "$EXIT_BUSY|yes" "fetch fails: EXIT_BUSY (try again later, not the commit's fault)"
+git -C "$G" remote set-url origin "$G"
+git -C "$G" checkout -q --detach "$new_commit"; echo "# local edit" >> "$G/deploy.sh"
+r="$( ( snapshot() { printf 'COMMIT=x\n' > "$1"; }; cmd_update "$old_commit" ) 2>&1)"; rc=$?
+eq "$rc|$(has "0|$r" "local changes")" "$EXIT_HOST|yes" "dirty checkout: EXIT_HOST"
+git -C "$G" checkout -q -- deploy.sh
 git -C "$G" checkout -q --detach "$new_commit"
 
 section "deploy.sh: a held lock exits EXIT_BUSY and names its owner"

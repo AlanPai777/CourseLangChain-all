@@ -10,8 +10,8 @@
 #   4. on any failure goes back: first the previous data release if one was switched in
 #      (with the code and image that are current, see rollback_to), then the snapshot's .env
 #      and commit with the previous images (no rebuild).
-# update exits 0 (deployed or already there), EXIT_UNCHANGED, EXIT_ROLLED_BACK or
-# EXIT_NEEDS_PERSON (lib.sh), so scripts/cd.sh can tell the outcomes apart.
+# update exits 0 (deployed or already there) or one of the EXIT_* codes in lib.sh, so
+# scripts/cd.sh can tell the outcomes apart.
 
 LAST_GOOD="$STATE_DIR/last_good"     # the deploy before the current one (for rollback)
 CURRENT="$STATE_DIR/current"         # the deploy that is live now
@@ -182,15 +182,17 @@ rollback_to() {   # rollback_to SNAPSHOT_FILE DATA_IMPORTED [auto|manual]
 
 cmd_update() {
   local ref="${1:-origin/main}" prev target from imported=0 rc=0 _changed
+  # Until the checkout moves nothing live changes. A dirty checkout or a failed snapshot is the
+  # host's problem, not the commit's; a failed fetch is worth another try later.
   # shellcheck disable=SC2034  # read by die() in lib.sh
-  DIE_CODE="$EXIT_UNCHANGED"      # until the checkout moves, a failure leaves the live stack as it was
+  DIE_CODE="$EXIT_HOST"
   require_clean
   ensure_state_dir
   prev="$(mktemp "$STATE_DIR/prev.XXXXXX")"
   snapshot "$prev"
   from="$(lock_get "$prev" COMMIT)"
-  git -C "$ROOT" fetch -q origin || die "git fetch failed"
-  target="$(git -C "$ROOT" rev-parse --verify "$ref^{commit}")" || die "unknown ref $ref"
+  git -C "$ROOT" fetch -q origin || { rm -f "$prev"; die_code "$EXIT_BUSY" "git fetch failed; nothing changed, try again later"; }
+  target="$(git -C "$ROOT" rev-parse --verify "$ref^{commit}")" || { rm -f "$prev"; die_code "$EXIT_UNCHANGED" "unknown ref $ref"; }
   if [[ "$target" == "$from" ]]; then
     log "already at ${target:0:7}"; rm -f "$prev"; return 0
   fi
@@ -200,7 +202,7 @@ cmd_update() {
     warn "checkout of ${target:0:7} failed"
     checkout "$from" || die_code "$EXIT_NEEDS_PERSON" "cannot return to ${from:0:7} after a failed checkout; needs a person"
     rm -f "$prev"
-    die "update to ${target:0:7} failed at checkout; nothing else changed"
+    die_code "$EXIT_UNCHANGED" "update to ${target:0:7} failed at checkout; nothing else changed"
   fi
   DEPLOY_CHILD=1 "$ROOT/deploy.sh" _apply || rc=$?
   if [[ $rc == 0 ]]; then

@@ -284,7 +284,7 @@ tail -f state/cd/cd.log
 |---|---|
 | `state/cd/halt` 存在 | 每 6 小時寄一次提醒 |
 | `state/cd/pause` 存在 | 什麼都不做 |
-| deploy.sh 的鎖（`state/.lock`） | 持有者還活著：等下一輪。持有者在主機重開之前拿的，或行程已經不在：停止 CD 並寄信，不自動刪鎖（中斷的部署狀態不明） |
+| deploy.sh 的鎖（`state/.lock`） | 持有者還活著：等下一輪，持有超過 `CD_LOCK_WARN_HOURS` 小時寄一封信。持有者在主機重開之前拿的、行程已經不在，或那個 pid 已經是別的程式：停止 CD 並寄信，不自動刪鎖（中斷的部署狀態不明） |
 | `git fetch` | 連續 30 分鐘失敗寄一封 |
 | 線上版本（`state/current`）被手動換過 | 換成 origin/main：接受。換成別的（rollback、update 到舊版）：暫停並寄信，免得下一輪又換回去 |
 | checkout 與 `state/current` 一致 | 停止並寄信 |
@@ -305,15 +305,17 @@ tail -f state/cd/cd.log
 | 碼 | 意思 | CD 怎麼做 |
 |---|---|---|
 | 0 | 部署成功 | 寄成功信（含換了哪些 commit），`./deploy.sh prune`，更新 `state/cd/bin/` |
-| 10 | 失敗，線上沒變（ref 不存在、checkout 有改動、checkout 失敗已回原位） | 跳過這個 commit，寄信 |
+| 10 | 這個 commit 部署不了，線上沒變（ref 不存在、checkout 失敗已回原位） | 跳過這個 commit，寄信 |
 | 11 | 失敗，已自動回滾，回滾後 smoke 通過 | 失敗在外部端點（Brain Agent 或規劃器的 `/models`）：`CD_EXTERNAL_RETRY` 的間隔（1h、4h、12h）各重試一次，之後跳過。其他原因：跳過。都寄信 |
-| 12 | 回滾停下，或回滾後 smoke 不過 | 停止 CD，寄需要人處理 |
-| 75 | 另一個 deploy.sh 在跑 | 下一輪再試 |
-| 其他 | 沒預期的失敗 | 停止 CD |
+| 12 | 回滾停下，或回滾後 smoke 不過 | 跳過這個 commit 並停止 CD，寄需要人處理 |
+| 13 | 部署前就停下，線上沒變，問題在主機（checkout 有本機修改、snapshot 失敗） | 停止 CD，不跳過；resume 後再試 |
+| 75 | 另一個 deploy.sh 在跑，或 update 自己的 git fetch 失敗 | 下一輪再試 |
+| 124 | 超過 `CD_UPDATE_TIMEOUT` 被中止 | 跳過並停止 CD，寄需要人處理 |
+| 其他 | 沒預期的失敗 | 跳過並停止 CD |
 
-跳過的 commit 不會再試；修好後合併新的 commit，或 `scripts/cd.sh retry <commit>`。
+跳過的 commit 不會再試，resume 也不會；修好後合併新的 commit，或 `scripts/cd.sh retry <commit>`。
 
-信由主機直接用 curl 寄 SMTP，帳號與 GlitchTip 共用（`GLITCHTIP_EMAIL_URL`、`GLITCHTIP_FROM_EMAIL`，收件 `ALERT_EMAIL_TO`），不經 GlitchTip：GlitchTip 在被部署的這一組裡，部署或回滾失敗時它可能也起不來。密碼經 curl 的 `-K` 從管線讀入，不出現在行程的命令列。信裡的主機路徑會換成 `<deploy dir>` 與 `~`。寄不出去的信留在 `state/cd/outbox/`（最多 50 封），下一輪重寄。
+信由主機直接用 curl 寄 SMTP，帳號與 GlitchTip 共用（`GLITCHTIP_EMAIL_URL`、`GLITCHTIP_FROM_EMAIL`，收件 `ALERT_EMAIL_TO`），不經 GlitchTip：GlitchTip 在被部署的這一組裡，部署或回滾失敗時它可能也起不來。帳號、密碼與寄件、收件地址都經 curl 的 `-K` 從管線讀入，不出現在行程的命令列。信裡的主機路徑會換成 `<deploy dir>` 與 `~`。寄不出去的信留在 `state/cd/outbox/`（最多 50 封），下一輪重寄。
 
 | 信的主旨 | 要做什麼 |
 |---|---|
@@ -321,7 +323,8 @@ tail -f state/cd/cd.log
 | 部署失敗，線上沒有變動 | 看信裡的錯誤行，修好後合併新的 commit |
 | 部署失敗，已回滾 | 同上 |
 | 部署失敗，已回滾；外部端點沒回應，N 後重試 | 確認 Brain Agent 與規劃器的端點（`OPENAI_BASE_URL`、`PLANNER_BASE_URL`），恢復後會自動重試 |
-| 需要人處理 | `./deploy.sh status`、`tail -n 100 state/deploy.log`，處理完 `scripts/cd.sh resume` |
+| 需要人處理 | `./deploy.sh status`、`tail -n 100 state/deploy.log`，處理完 `scripts/cd.sh resume`；鎖的問題先確認沒有 deploy.sh 在跑，再 `rm -rf state/.lock` |
+| deploy.sh 已經跑了超過 N 小時 | 看 `state/deploy.log` 判斷是否卡住；確定沒在跑才 `rm -rf state/.lock` |
 | 偵測到手動部署，CD 已暫停 | 確定要讓 CD 繼續部署 origin/main 時 `scripts/cd.sh resume` |
 | main 的 CI 沒過，不部署 | 修好後合併新的 commit |
 | 資料成品還沒放好，等待中 | 把成品放進 `DATA_SOURCE` |
@@ -339,6 +342,8 @@ tail -f state/cd/cd.log
 | `CD_MAX_DEFER_MINUTES` | 30 | 最多延後多久；0 表示不延後 |
 | `CD_EXTERNAL_RETRY` | `1h 4h 12h` | 外部端點失敗時的重試間隔 |
 | `CD_HALT_REMIND_HOURS` | 6 | 停止期間多久提醒一次 |
+| `CD_UPDATE_TIMEOUT` | 4h | 一次 `./deploy.sh update` 最多跑多久（GPU 映像建置加資料匯入也遠低於此） |
+| `CD_LOCK_WARN_HOURS` | 3 | deploy.sh 持有鎖超過幾小時就寄信 |
 | `CD_NOTIFY` | email | email、file（寫到 `state/cd/notify.out`，演練用）、off |
 | `CD_CI_GATE` | on | off 只給 origin 不在 GitHub 的演練用 |
 | `CD_REQUIRED_CHECKS` | 7 個 CI job 的名稱 | ci.yml 的 job 改名時要一起改 |

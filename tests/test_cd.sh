@@ -30,7 +30,7 @@ cat > "$TMP/bin/curl" <<'EOF'
 printf '%s\n' "$*" >> "$CURL_LOG"
 case "$*" in
   *check-runs*) cat "${FAKE_CHECKS:?}" ;;
-  *--mail-rcpt*)
+  *--upload-file*)
     for a in "$@"; do [[ "$prev" == -K ]] && cat "$a" >> "$CURL_LOG.cfg"; prev="$a"; done
     [[ "${FAKE_SMTP_FAIL:-0}" == 1 ]] && exit 67
     exit 0 ;;
@@ -72,6 +72,7 @@ cat > "$ROOT/deploy.sh" <<'EOF'
 echo "$*" >> "$DEPLOY_LOG"
 [[ "$1" == update ]] || exit 0
 [[ -n "${FAKE_OUT:-}" ]] && printf '%s\n' "$FAKE_OUT"
+[[ -n "${FAKE_SLEEP:-}" ]] && sleep "$FAKE_SLEEP"
 rc="${FAKE_RC:-0}"
 if [[ "$rc" == 0 ]]; then
   git -C "$ROOT" checkout -q --detach "$2"
@@ -94,6 +95,7 @@ calls() { grep -c '^update' "$DEPLOY_LOG" 2>/dev/null || echo 0; }
 last_call() { grep '^update' "$DEPLOY_LOG" | tail -n 1 | cut -d' ' -f2; }
 mails() { grep -c '^== ' "$CDD/notify.out" 2>/dev/null || echo 0; }
 last_mail() { grep '^== ' "$CDD/notify.out" | tail -n 1; }
+last_body() { awk '/^== /{b=""} {b=b $0 "\n"} END{printf "%s", b}' "$CDD/notify.out"; }
 live() { sed -n 's/^COMMIT=//p' "$STATE_DIR/current"; }
 reset() { rm -f "$DEPLOY_LOG"; rm -rf "$CDD"; unset FAKE_RC FAKE_OUT FAKE_WEB_LOG; checks completed '"success"'; write_env; }
 
@@ -164,20 +166,50 @@ tick
 eq "$(calls)|$(mails)" "1|1" "halted: no deploy, no new mail inside 6 hours"
 echo 0 > "$CDD/halt_reminded"; tick
 eq "$(mails)|$(last_mail | grep -c '仍然停止中')" "2|1" "reminder after 6 hours"
-bash "$CD" resume >/dev/null; FAKE_RC=1 tick
-eq "$(test -f "$CDD/halt" && echo halted)|$(calls)" "halted|2" "resume deploys again; exit 1 (unexpected) halts too"
+eq "$(grep -c "^$c7 rollback-failed" "$CDD/skip")" 1 "the commit is skipped"
 bash "$CD" resume >/dev/null; tick
-eq "$(live)" "$c7" "deployed after resume"
+eq "$(calls)|$(test -f "$CDD/halt" && echo halted || echo running)" "1|running" "resume alone does not deploy it again"
+bash "$CD" retry "$c7" >/dev/null; FAKE_RC=1 tick
+eq "$(test -f "$CDD/halt" && echo halted)|$(calls)" "halted|2" "retry deploys it; exit 1 (unexpected) halts too"
+bash "$CD" resume >/dev/null; bash "$CD" retry "$c7" >/dev/null; tick
+eq "$(live)" "$c7" "deployed after resume and retry"
+
+section "update exits EXIT_HOST (dirty checkout): halt, the commit is not skipped"
+reset; c7b="$(push c7b)"
+FAKE_RC=13 FAKE_OUT="[deploy] ERROR: the checkout has local changes" tick
+eq "$(grep -c '主機需要人處理' "$CDD/halt")|$(cat "$CDD/skip" 2>/dev/null | grep -c "^$c7b")" "1|0" "halted, not skipped"
+bash "$CD" resume >/dev/null; tick
+eq "$(live)" "$c7b" "resume: deployed"
+
+if command -v timeout >/dev/null 2>&1; then
+  section "an update that hangs is stopped after CD_UPDATE_TIMEOUT"
+  reset; c7c="$(push c7c)"
+  write_env CD_UPDATE_TIMEOUT=1s
+  FAKE_SLEEP=5 tick
+  eq "$(grep -c 'CD_UPDATE_TIMEOUT' "$CDD/halt")|$(grep -c "^$c7c rollback-failed" "$CDD/skip")" "1|1" "timed out: halt and skip"
+  bash "$CD" resume >/dev/null; write_env
+fi
 
 section "deploy.sh's lock: running means wait, left by a reboot or a dead process means halt"
 reset; c8="$(push c8)"
 mkdir -p "$STATE_DIR/.lock"
-printf 'PID=%s\nBOOT=boot-1\nSTARTED=1\nCMD=update\n' "$$" > "$STATE_DIR/.lock/owner"
+(exec -a deploy.sh sleep 300) & holder=$!      # a live process that looks like deploy.sh
+printf 'PID=%s\nBOOT=boot-1\nSTARTED=%s\nCMD=update\n' "$holder" "$(date +%s)" > "$STATE_DIR/.lock/owner"
 tick
-eq "$(calls)|$(test -f "$CDD/halt" && echo halted || echo running)" "0|running" "owner alive, same boot: wait"
+eq "$(calls)|$(test -f "$CDD/halt" && echo halted || echo running)|$(mails)" "0|running|0" "owner alive, same boot: wait"
+printf 'PID=%s\nBOOT=boot-1\nSTARTED=%s\nCMD=update\n' "$holder" "$(( $(date +%s) - 4 * 3600 ))" > "$STATE_DIR/.lock/owner"
+tick; tick
+eq "$(calls)|$(mails)|$(last_mail | grep -c '超過 3 小時')|$(test -f "$CDD/halt" && echo halted || echo running)" "0|1|1|running" "held over 3 hours: one mail, still waiting"
+if [[ -r /proc/$$/cmdline ]]; then
+  printf 'PID=%s\nBOOT=boot-1\nSTARTED=%s\nCMD=update\n' "$$" "$(date +%s)" > "$STATE_DIR/.lock/owner"
+  tick
+  eq "$(grep -c 'another program' "$CDD/halt")" 1 "pid now runs another program: halt"
+  bash "$CD" resume >/dev/null
+fi
+kill "$holder" 2>/dev/null
 printf 'PID=%s\nBOOT=boot-0\nSTARTED=1\nCMD=update\n' "$$" > "$STATE_DIR/.lock/owner"
 tick
-eq "$(calls)|$(grep -c 'rebooted' "$CDD/halt")" "0|1" "taken before a reboot: halt"
+eq "$(calls)|$(grep -c 'rebooted' "$CDD/halt")|$(last_body | grep -c 'rm -rf state/.lock')" "0|1|1" "taken before a reboot: halt; the mail says to remove the lock first"
 bash "$CD" resume >/dev/null
 printf 'PID=999999\nBOOT=boot-1\nSTARTED=1\nCMD=update\n' > "$STATE_DIR/.lock/owner"
 tick
@@ -266,7 +298,9 @@ write_env CD_NOTIFY=email 'GLITCHTIP_EMAIL_URL=smtp+tls://me%40example.com:s3cr"
   GLITCHTIP_FROM_EMAIL=me@example.com ALERT_EMAIL_TO=you@example.com
 rm -rf "$CDD/outbox"; : > "$CURL_LOG"; : > "$CURL_LOG.cfg"
 FAKE_SMTP_FAIL=1 notify "主旨" "內容 $ROOT/state" 2>/dev/null
-eq "$(outbox_count)|$(grep -c 's3cr' "$CURL_LOG")" "1|0" "failed send: kept in the outbox; password not in curl's arguments"
+eq "$(outbox_count)|$(grep -c -e 's3cr' -e 'me@example' -e 'you@example' "$CURL_LOG")" "1|0" "failed send: kept in the outbox; no password or address in curl's arguments"
+eq "$(grep -c -e '^mail-from = "me@example.com"$' -e '^mail-rcpt = "you@example.com"$' "$CURL_LOG.cfg")" 2 "addresses reach curl through -K"
+eq "$(url_decode 'a%40b:p\\q+r%2F')" 'a@b:p\\q+r/' "url_decode: only %XX; backslash and + kept"
 eq "$(grep -c 'user = "me@example.com:s3cr\\"et"' "$CURL_LOG.cfg")" 1 "password reaches curl through -K, quotes escaped"
 eq "$(grep -c '<deploy dir>/state' "$CDD/outbox/"*)" 1 "paths of the host are scrubbed"
 outbox_flush 2>/dev/null

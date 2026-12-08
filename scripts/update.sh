@@ -100,17 +100,51 @@ cmd_up() {
   log "up: done. $(web_url)"
 }
 
-rollback_to() {   # rollback_to SNAPSHOT_FILE DATA_IMPORTED
-  local snap="$1" data_imported="$2" commit env_copy want_rel tag
+# missing_submodules COMMIT -> "path@sha" for each submodule commit COMMIT needs that cannot be
+# had (one fetch is tried first). Prints nothing when checkout can get them all.
+missing_submodules() {
+  local _mode type sha path
+  git -C "$ROOT" ls-tree -r "$1" | while read -r _mode type sha path; do
+    [[ "$type" == commit ]] || continue
+    git -C "$ROOT/$path" cat-file -e "$sha^{commit}" 2>/dev/null && continue
+    git -C "$ROOT/$path" fetch -q origin 2>/dev/null || true
+    git -C "$ROOT/$path" cat-file -e "$sha^{commit}" 2>/dev/null || echo "$path@${sha:0:7}"
+  done
+}
+
+# state_before_rollback MODE DATA_IMPORTED: what is switched when a rollback stops at its checks.
+state_before_rollback() {
+  if [[ "$1" != auto ]]; then echo "nothing changed"; return; fi
+  local data=""
+  [[ "$2" == 1 ]] && data=" and the database to the new release"
+  echo "nothing is rolled back; the failed update already switched the checkout and .env$data"
+}
+
+# image_gone_help COMMIT ENV_COPY DATA_IMPORTED: how to get the old version back without its image.
+image_gone_help() {
+  local first=""
+  # an older image cannot read a newer release's contract.yaml, so the data goes back first
+  [[ "$3" == 1 ]] && first="First roll the data back with the current code: docker compose run --rm --no-deps nccu-ops rollback. Then "
+  echo "${first:-To bring it back: }git checkout --detach ${1:0:7} && git submodule update --init && cp $2 .env && ./deploy.sh up (builds the image)."
+}
+
+rollback_to() {   # rollback_to SNAPSHOT_FILE DATA_IMPORTED [auto|manual]
+  local snap="$1" data_imported="$2" mode="${3:-manual}" commit env_copy want_rel tag here missing stopped
   commit="$(lock_get "$snap" COMMIT)"; env_copy="$(lock_get "$snap" ENV_COPY)"
   want_rel="$(lock_get "$snap" RELEASE)"
+  here="$(git -C "$ROOT" rev-parse HEAD)" || die "git rev-parse failed"
+  stopped="$(state_before_rollback "$mode" "$data_imported")"
   warn "rolling back to ${commit:0:7}"
   # everything the code step needs, checked before the data is touched
-  [[ -f "$env_copy" ]] || die "rollback: the snapshot's .env copy $env_copy is missing"
+  [[ -f "$env_copy" ]] || die "rollback: the snapshot's .env copy $env_copy is missing; $stopped"
   git -C "$ROOT" cat-file -e "$commit^{commit}" 2>/dev/null ||
-    die "rollback: commit ${commit:0:7} is not in this checkout; nothing changed"
-  for tag in "$(image_ref app "$(lock_get "$snap" APP_TAG)")" "$(image_ref web "$(lock_get "$snap" WEB_TAG)")"; do
-    image_exists "$tag" || die "rollback: image $tag is gone (pruned?); nothing changed. Check out ${commit:0:7} and ./deploy.sh build first"
+    die "rollback: commit ${commit:0:7} is not in this checkout; $stopped"
+  missing="$(missing_submodules "$commit")"
+  [[ -z "$missing" ]] || die "rollback: submodule commit not available: ${missing//$'\n'/ }; $stopped"
+  # image names under the snapshot's own project name, as that .env will be restored
+  for tag in "$(ENV_FILE="$env_copy" image_ref app "$(lock_get "$snap" APP_TAG)")" \
+             "$(ENV_FILE="$env_copy" image_ref web "$(lock_get "$snap" WEB_TAG)")"; do
+    image_exists "$tag" || die "rollback: image $tag is gone (pruned?); $stopped. $(image_gone_help "$commit" "$env_copy" "$data_imported")"
   done
   DATA_CHANGED=0
   # The data goes back while the checkout, .env and so the nccu-ops image are still the current
@@ -126,7 +160,14 @@ rollback_to() {   # rollback_to SNAPSHOT_FILE DATA_IMPORTED
     fi
     DATA_CHANGED=1
   fi
-  checkout "$commit" || die "rollback: cannot check out ${commit:0:7} with its submodules; needs a person"
+  if ! checkout "$commit"; then
+    checkout "$here" || warn "rollback: could not return to ${here:0:7} either"
+    local data="The data was not changed." retry="rollback"
+    [[ "$data_imported" == 1 ]] && data="The database is already back on ${want_rel:-(initdb)}."
+    # after a failed update, last_good is the deploy before the one wanted here
+    [[ "$mode" == auto ]] && retry="update ${commit:0:7}"
+    die "rollback: cannot check out ${commit:0:7} with its submodules. $data The checkout and .env are still the current ones. Needs a person: once the checkout works, run ./deploy.sh $retry"
+  fi
   (umask 077 && cp "$env_copy" "$ENV_FILE") || die "rollback: cannot restore .env"
   bring_up || die "rollback: docker compose up failed"
   # The checked-out version's own smoke, in a new process: this process runs the scripts of the
@@ -166,7 +207,7 @@ cmd_update() {
   fi
   if [[ -f "$APPLY_RESULT" ]]; then read -r _changed imported < "$APPLY_RESULT"; fi
   rm -f "$APPLY_RESULT"
-  rollback_to "$prev" "$imported"
+  rollback_to "$prev" "$imported" auto
   mv "$prev" "$STATE_DIR/failed_from"
   die "update to ${target:0:7} failed and was rolled back (see state/deploy.log)"
 }

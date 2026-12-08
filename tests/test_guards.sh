@@ -352,6 +352,67 @@ current_again; r="$(run rollback_data snap_nocommit)"
 eq "$(rc_of "$r")|$(test -e "$OPS_LOG" && echo ran || echo not-run)" "1|not-run" "old commit missing: refused before touching the data"
 current_again
 
+section "rollback checks the submodule commits before touching the data"
+git -C "$G" checkout -q --detach "$new_commit"
+git -C "$G" update-index --add --cacheinfo 160000,0123456789012345678901234567890123456789,CourseLangChain
+git -C "$G" -c user.name=t -c user.email=t@example.com commit -q -m "gitlink to a commit nobody has"
+broken_commit="$(git -C "$G" rev-parse HEAD)"
+printf 'COMMIT=%s\nAPP_TAG=aaaaaaa-cpu-000000\nWEB_TAG=bbbbbbb-000000\nRELEASE=r1\nENV_COPY=%s\n' "$broken_commit" "$STATE_DIR/env.old" > "$STATE_DIR/snap_nosub"
+current_again; r="$(run rollback_data snap_nosub)"
+eq "$(rc_of "$r")|$(test -e "$OPS_LOG" && echo ran || echo not-run)" "1|not-run" "submodule commit missing: refused before touching the data"
+eq "$(has "$r" "CourseLangChain")|$(has "$r" "nothing changed")" "yes|yes" "and names the submodule"
+
+section "checkout failing after the data went back says where things stand"
+checkout_fails() {   # checkout_fails MODE: the old commit cannot be checked out, the current one can
+  ( run_ops() { :; }; db_release() { echo r1; }
+    checkout() { [[ "$1" != "$old_commit" ]] && git -C "$G" checkout -q --detach "$1"; }
+    export FAKE_IMAGES="nccu-test-app:aaaaaaa-cpu-000000 nccu-test-web:bbbbbbb-000000"
+    rollback_to "$STATE_DIR/snap_data" 1 "$1" )
+}
+current_again; r="$(run checkout_fails auto)"
+eq "$(rc_of "$r")|$(has "$r" "database is already back on r1")|$(has "$r" "./deploy.sh update ${old_commit:0:7}")" "1|yes|yes" "automatic: data is back, retry with update <from>"
+eq "$(git -C "$G" rev-parse HEAD)|$(env_get APP_TAG)" "$new_commit|9999999-cpu-000000" "checkout and .env are the current ones"
+current_again; r="$(run checkout_fails manual)"
+eq "$(has "$r" "database is already back on r1")|$(has "$r" "./deploy.sh rollback")" "yes|yes" "manual: retry with rollback"
+
+section "a missing old image: the advice never sends an old image to a newer contract"
+gone() {   # gone IMPORTED MODE
+  ( run_ops() { echo ran >> "$OPS_LOG"; }; db_release() { echo r1; }; export FAKE_IMAGES=""
+    rollback_to "$STATE_DIR/snap_data" "$1" "$2" )
+}
+current_again; r="$(run gone 1 manual)"
+eq "$(has "$r" "nothing changed")|$(has "$r" "nccu-ops rollback")" "yes|yes" "manual with data: nothing changed, roll the data back with the current code first"
+current_again; r="$(run gone 1 auto)"
+eq "$(has "$r" "nothing changed")|$(has "$r" "already switched")|$(has "$r" "nccu-ops rollback")" "no|yes|yes" "automatic with data: says what is already switched"
+current_again; r="$(run gone 0 manual)"
+eq "$(has "$r" "nothing changed")|$(has "$r" "nccu-ops rollback")" "yes|no" "no data switched: only the code to bring back"
+current_again; r="$(run gone 0 auto)"
+eq "$(has "$r" "nothing changed")|$(has "$r" "already switched")" "no|yes" "automatic without data: the checkout is already switched"
+eq "$(test -e "$OPS_LOG" && echo ran || echo not-run)" not-run "none of them touched the data"
+
+section "a failed update rolls back by itself: data with the new code, then the old code"
+git -C "$G" checkout -q --detach "$old_commit"
+printf '#!/usr/bin/env bash\ncase "$1" in smoke) echo "live smoke" >> "$SMOKE_LOG" ;; esac\n' > "$G/deploy.sh"
+git -C "$G" -c user.name=t -c user.email=t@example.com commit -q -am live
+live_commit="$(git -C "$G" rev-parse HEAD)"
+printf '#!/usr/bin/env bash\ncase "$1" in _apply) echo "1 1" > "$STATE_DIR/.apply_result"; sed -i.bak s/aaaaaaa/9999999/ "$ENV_FILE"; exit 1 ;; esac\n' > "$G/deploy.sh"
+git -C "$G" -c user.name=t -c user.email=t@example.com commit -q -am next
+next_commit="$(git -C "$G" rev-parse HEAD)"
+git -C "$G" remote add origin "$G" 2>/dev/null || true
+git -C "$G" checkout -q --detach "$live_commit"
+printf 'COMPOSE_PROJECT_NAME=nccu-test\nAPP_TAG=aaaaaaa-cpu-000000\nWEB_TAG=bbbbbbb-000000\n' > "$ENV_FILE"
+rm -f "$OPS_LOG" "$SMOKE_LOG"
+failed_update() {
+  ( run_ops() { echo "ops $2 head=$(git -C "$G" rev-parse HEAD) app=$(env_get APP_TAG)" >> "$OPS_LOG"; }
+    db_release() { echo r1; }
+    export FAKE_IMAGES="nccu-test-app:aaaaaaa-cpu-000000 nccu-test-web:bbbbbbb-000000" FAKE_PG_HASH=aaa FAKE_WANT_HASH=aaa
+    cmd_update "$next_commit" )
+}
+r="$(run failed_update)"
+eq "$(rc_of "$r")|$(has "$r" "failed and was rolled back")" "1|yes" "update reports the failure and the rollback"
+eq "$(cat "$OPS_LOG")" "ops rollback head=$next_commit app=9999999-cpu-000000" "data rolled back by the new code and image"
+eq "$(git -C "$G" rev-parse HEAD)|$(env_get APP_TAG)|$(cat "$SMOKE_LOG")" "$live_commit|aaaaaaa-cpu-000000|live smoke" "then the live version again"
+
 section "mask_url"
 eq "$(mask_url 'https://user:secret@host/r/115?token=abc')" 'https://***@host/r/115?***' "userinfo and query masked"
 eq "$(mask_url 'https://host/r/115')" 'https://host/r/115' "plain URL unchanged"

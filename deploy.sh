@@ -28,13 +28,21 @@ done
 usage() { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; }
 
 # One deploy.sh at a time (mkdir is atomic; flock is not on every system). The _apply
-# child of update runs under its parent's lock.
+# child of update runs under its parent's lock. state/.lock/owner says who holds it, so
+# scripts/cd.sh can tell a running deploy from one that a reboot or a kill cut short.
 LOCK="$STATE_DIR/.lock"
+lock_owner() {
+  local f="$LOCK/owner"
+  if [[ -f "$f" ]]; then echo "pid $(lock_get "$f" PID), ./deploy.sh $(lock_get "$f" CMD)"
+  else echo "owner unknown"; fi
+}
 take_lock() {
   [[ "${DEPLOY_CHILD:-0}" == 1 ]] && return 0
   ensure_state_dir
-  mkdir "$LOCK" 2>/dev/null || die "another deploy.sh is running (remove $LOCK if it is not)"
-  trap 'rmdir "$LOCK" 2>/dev/null || true' EXIT
+  mkdir "$LOCK" 2>/dev/null ||
+    die_code "$EXIT_BUSY" "another deploy.sh is running ($(lock_owner)); if it is not, rm -rf $LOCK"
+  printf 'PID=%s\nBOOT=%s\nSTARTED=%s\nCMD=%s\n' "$$" "$(boot_id)" "$(date +%s)" "$1" > "$LOCK/owner"
+  trap 'rm -f "$LOCK/owner"; rmdir "$LOCK" 2>/dev/null || true' EXIT
 }
 
 # Commands that change something are logged to state/deploy.log (mode 600) as well.
@@ -42,6 +50,7 @@ log_to_file() {
   [[ "${DEPLOY_CHILD:-0}" == 1 ]] && return 0      # the parent already tees the output
   local f="$STATE_DIR/deploy.log"
   ensure_state_dir
+  rotate_log "$f" $((5 * 1024 * 1024)) 3      # under the lock taken just before
   (umask 077 && touch "$f")
   chmod 600 "$f"
   printf '\n===== %s ./deploy.sh %s\n' "$(date '+%Y/%m/%d %H:%M:%S')" "$*" >> "$f"
@@ -76,7 +85,7 @@ main() {
   esac
   case "$cmd" in
     init|up|update|rollback|build|models|data|prune|_apply)
-      take_lock; log_to_file "$cmd" "$@" ;;
+      take_lock "$cmd"; log_to_file "$cmd" "$@" ;;
   esac
   case "$cmd" in
     init) cmd_init "$@" ;;

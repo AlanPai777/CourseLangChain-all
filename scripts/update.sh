@@ -10,6 +10,8 @@
 #   4. on any failure goes back: first the previous data release if one was switched in
 #      (with the code and image that are current, see rollback_to), then the snapshot's .env
 #      and commit with the previous images (no rebuild).
+# update exits 0 (deployed or already there), EXIT_UNCHANGED, EXIT_ROLLED_BACK or
+# EXIT_NEEDS_PERSON (lib.sh), so scripts/cd.sh can tell the outcomes apart.
 
 LAST_GOOD="$STATE_DIR/last_good"     # the deploy before the current one (for rollback)
 CURRENT="$STATE_DIR/current"         # the deploy that is live now
@@ -180,6 +182,8 @@ rollback_to() {   # rollback_to SNAPSHOT_FILE DATA_IMPORTED [auto|manual]
 
 cmd_update() {
   local ref="${1:-origin/main}" prev target from imported=0 rc=0 _changed
+  # shellcheck disable=SC2034  # read by die() in lib.sh
+  DIE_CODE="$EXIT_UNCHANGED"      # until the checkout moves, a failure leaves the live stack as it was
   require_clean
   ensure_state_dir
   prev="$(mktemp "$STATE_DIR/prev.XXXXXX")"
@@ -194,7 +198,7 @@ cmd_update() {
   rm -f "$APPLY_RESULT"
   if ! checkout "$target"; then
     warn "checkout of ${target:0:7} failed"
-    checkout "$from" || die "cannot return to ${from:0:7} after a failed checkout; needs a person"
+    checkout "$from" || die_code "$EXIT_NEEDS_PERSON" "cannot return to ${from:0:7} after a failed checkout; needs a person"
     rm -f "$prev"
     die "update to ${target:0:7} failed at checkout; nothing else changed"
   fi
@@ -207,9 +211,11 @@ cmd_update() {
   fi
   if [[ -f "$APPLY_RESULT" ]]; then read -r _changed imported < "$APPLY_RESULT"; fi
   rm -f "$APPLY_RESULT"
+  # shellcheck disable=SC2034  # read by die() in lib.sh
+  DIE_CODE="$EXIT_NEEDS_PERSON"   # any stop inside the rollback
   rollback_to "$prev" "$imported" auto
   mv "$prev" "$STATE_DIR/failed_from"
-  die "update to ${target:0:7} failed and was rolled back (see state/deploy.log)"
+  die_code "$EXIT_ROLLED_BACK" "update to ${target:0:7} failed and was rolled back (see state/deploy.log)"
 }
 
 cmd_rollback() {

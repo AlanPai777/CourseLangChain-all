@@ -1,16 +1,7 @@
-# 自動更新：前後端 submodule 有新 commit 時，各自開一個 PR 把指標往前移，CI 會跑過一遍。
-# 合併之後在部署主機上手動 ./deploy.sh update。
+# 自動更新 GitHub Actions 的版本。submodule 指標改由 .github/workflows/bump.yml 更新（每 10 分鐘，
+# CI 綠就自動合併），見 OPERATIONS.md「自動部署」。
 version: 2
 updates:
-  - package-ecosystem: gitsubmodule
-    directory: /
-    schedule:
-      interval: daily            # 平日每天一次
-      time: "06:00"
-      timezone: Asia/Taipei
-    open-pull-requests-limit: 2
-    commit-message:
-      prefix: deploy
   - package-ecosystem: github-actions
     directory: /
     schedule:

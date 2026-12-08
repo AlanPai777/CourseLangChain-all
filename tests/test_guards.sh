@@ -409,7 +409,7 @@ failed_update() {
     cmd_update "$next_commit" )
 }
 r="$(run failed_update)"
-eq "$(rc_of "$r")|$(has "$r" "failed and was rolled back")" "1|yes" "update reports the failure and the rollback"
+eq "$(rc_of "$r")|$(has "$r" "failed and was rolled back")" "$EXIT_ROLLED_BACK|yes" "update reports the failure and the rollback (EXIT_ROLLED_BACK)"
 eq "$(cat "$OPS_LOG")" "ops rollback head=$next_commit app=9999999-cpu-000000" "data rolled back by the new code and image"
 eq "$(git -C "$G" rev-parse HEAD)|$(env_get APP_TAG)|$(cat "$SMOKE_LOG")" "$live_commit|aaaaaaa-cpu-000000|live smoke" "then the live version again"
 
@@ -581,5 +581,50 @@ printf 'COMPOSE_PROJECT_NAME=nccu\nHOST_UID=1000\nHOST_GID=1000\n' > "$ENV_FILE"
 r="$(run fill_defaults)"      # the fake docker reports every volume as existing
 eq "$(rc_of "$r")" 1 "refused"
 eq "$(has "$r" "second stack")" yes "says a second stack needs its own COMPOSE_PROJECT_NAME"
+
+section "update exits with a code that says what happened (scripts/cd.sh reads it)"
+git -C "$G" remote add origin "$G" 2>/dev/null || true
+update_rc() {   # update_rc [ENV...]: cmd_update from new_commit to old_commit, the rollback stubbed
+  git -C "$G" checkout -q --detach "$new_commit"
+  ( require_clean() { :; }
+    snapshot() { printf 'COMMIT=%s\n' "$(git -C "$G" rev-parse HEAD)" > "$1"; }
+    rollback_to() { [[ "${FAKE_RB:-ok}" == ok ]] || die "rollback stopped"; checkout "$new_commit"; }
+    for kv in "$@"; do export "${kv?}"; done
+    cmd_update "$old_commit" ) >/dev/null 2>&1
+  echo $?
+}
+eq "$(update_rc)" 0 "the old version's _apply passes: 0"
+eq "$(update_rc FAKE_OLD_SMOKE_RC=1)" "$EXIT_ROLLED_BACK" "_apply fails, rollback done: EXIT_ROLLED_BACK"
+eq "$(update_rc FAKE_OLD_SMOKE_RC=1 FAKE_RB=stop)" "$EXIT_NEEDS_PERSON" "_apply fails, rollback stops: EXIT_NEEDS_PERSON"
+r="$( ( require_clean() { :; }; snapshot() { printf 'COMMIT=x\n' > "$1"; }; cmd_update 0123456789abcdef ) 2>&1)"; rc=$?
+eq "$rc|$(has "0|$r" "unknown ref")" "$EXIT_UNCHANGED|yes" "unknown ref: EXIT_UNCHANGED"
+git -C "$G" remote set-url origin "$TMP/nowhere.git"
+r="$( ( require_clean() { :; }; snapshot() { printf 'COMMIT=x\n' > "$1"; }; cmd_update "$old_commit" ) 2>&1)"; rc=$?
+eq "$rc|$(has "0|$r" "git fetch failed")" "$EXIT_BUSY|yes" "fetch fails: EXIT_BUSY (try again later, not the commit's fault)"
+git -C "$G" remote set-url origin "$G"
+git -C "$G" checkout -q --detach "$new_commit"; echo "# local edit" >> "$G/deploy.sh"
+r="$( ( snapshot() { printf 'COMMIT=x\n' > "$1"; }; cmd_update "$old_commit" ) 2>&1)"; rc=$?
+eq "$rc|$(has "0|$r" "local changes")" "$EXIT_HOST|yes" "dirty checkout: EXIT_HOST"
+git -C "$G" checkout -q -- deploy.sh
+git -C "$G" checkout -q --detach "$new_commit"
+
+section "deploy.sh: a held lock exits EXIT_BUSY and names its owner"
+printf 'COMPOSE_PROJECT_NAME=nccu-test\n' > "$ENV_FILE"
+mkdir -p "$STATE_DIR/.lock"
+printf 'PID=4242\nBOOT=b\nSTARTED=1\nCMD=update\n' > "$STATE_DIR/.lock/owner"
+r="$(run "$HERE/../deploy.sh" prune)"
+eq "$(rc_of "$r")|$(has "$r" "pid 4242, ./deploy.sh update")" "$EXIT_BUSY|yes" "busy: EXIT_BUSY, owner named"
+rm -rf "$STATE_DIR/.lock"
+BOOT_ID_FILE="$TMP/boot" && echo boot-1 > "$BOOT_ID_FILE" && export BOOT_ID_FILE
+r="$(run "$HERE/../deploy.sh" prune)"
+eq "$(rc_of "$r")|$(test -e "$STATE_DIR/.lock" && echo left || echo removed)" "0|removed" "prune takes and releases the lock (owner file too)"
+
+section "rotate_log"
+f="$TMP/rot.log"; rm -f "$f"*
+printf '%04000d' 0 > "$f"; rotate_log "$f" 5000 3
+rotated() { local x out=""; for x in "$f".*; do [[ -e "$x" ]] && out+="${x##*/} "; done; echo "$out"; }
+eq "$(rotated)" "" "under the limit: untouched"
+for i in 1 2 3 4 5; do printf '%06000d' "$i" > "$f"; rotate_log "$f" 5000 3; done
+eq "$(rotated)|$(tail -c 1 "$f.1")" "rot.log.1 rot.log.2 rot.log.3 |5" "keeps KEEP old files, newest in .1"
 
 finish

@@ -14,7 +14,39 @@ MANAGED_END="# <<< managed by deploy.sh"
 
 log()  { printf '[deploy] %s\n' "$*" >&2; }
 warn() { printf '[deploy] WARN: %s\n' "$*" >&2; }
-die()  { printf '[deploy] ERROR: %s\n' "$*" >&2; exit 1; }
+die()  { printf '[deploy] ERROR: %s\n' "$*" >&2; exit "${DIE_CODE:-1}"; }
+
+# Exit codes of ./deploy.sh update, read by scripts/cd.sh. Any other non-zero code (1 from a
+# plain die or an unexpected failure) means the same as EXIT_NEEDS_PERSON to cd.sh.
+# shellcheck disable=SC2034  # used by deploy.sh, update.sh and cd.sh
+EXIT_UNCHANGED=10      # this commit cannot be deployed (unknown ref, checkout failed); nothing changed
+# shellcheck disable=SC2034
+EXIT_ROLLED_BACK=11    # failed, rolled back, and the previous version's smoke passed
+# shellcheck disable=SC2034
+EXIT_NEEDS_PERSON=12   # the rollback stopped, or its smoke failed
+# shellcheck disable=SC2034
+EXIT_HOST=13           # nothing changed; the host needs a person (dirty checkout, failed snapshot)
+# shellcheck disable=SC2034
+EXIT_BUSY=75           # another deploy.sh holds state/.lock, or git fetch failed; nothing was done
+die_code() { local code="$1"; shift; printf '[deploy] ERROR: %s\n' "$*" >&2; exit "$code"; }
+
+# boot_id -> an id that changes with every boot of the host (a lock left by a deploy that a
+# reboot cut short has another boot id than the running system). BOOT_ID_FILE is for tests.
+boot_id() { cat "${BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}" 2>/dev/null || echo unknown; }
+
+# rotate_log FILE MAX_BYTES KEEP: once FILE is over MAX_BYTES, shift FILE.1..FILE.KEEP and
+# start a new FILE. The caller holds the lock of whoever writes FILE.
+rotate_log() {
+  local f="$1" max="$2" keep="$3" i size
+  [[ -f "$f" ]] || return 0
+  size="$(wc -c < "$f")"
+  (( size > max )) || return 0
+  rm -f "$f.$keep"
+  for (( i = keep - 1; i >= 1; i-- )); do
+    if [[ -f "$f.$i" ]]; then mv "$f.$i" "$f.$((i + 1))"; fi
+  done
+  mv "$f" "$f.1"
+}
 
 # mask_url URL: drop user:password@ and the query string before a URL goes into a log.
 mask_url() { printf '%s' "$1" | sed -E 's#://[^/@]+@#://***@#; s#\?.*$#?***#'; }

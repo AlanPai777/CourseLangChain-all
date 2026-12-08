@@ -258,9 +258,10 @@ GitHub（repo 管理者）：
 
 0. 先手動把含 `scripts/cd.sh` 的版本部署上線（`./deploy.sh update`）。CD 讀的是 `./deploy.sh update` 的結果碼，而 update 執行的是線上那一版的 `scripts/update.sh`；更早的版本任何失敗都是 exit 1，CD 會當成需要人處理而停下。
 1. `.env` 填好寄信設定（README 的「錯誤通知信」）：`GLITCHTIP_EMAIL_URL`、`GLITCHTIP_FROM_EMAIL`、`ALERT_EMAIL_TO`。
-2. `scripts/cd.sh install`：把 cd.sh、notify.sh、lib.sh 複製到 `state/cd/bin/`，印出 crontab 那一行。
-3. `crontab -e` 加上那一行（`*/5 * * * * <部署目錄>/state/cd/bin/cd.sh tick >/dev/null 2>&1`）。
-4. `scripts/cd.sh status` 與 `state/cd/cd.log` 看第一輪。
+2. `scripts/cd.sh mail-test`：寄一封測試信，確認寄得出去。
+3. `scripts/cd.sh install`：把 cd.sh、notify.sh、lib.sh 複製到 `state/cd/bin/`，印出 crontab 那一行。
+4. `crontab -e` 加上那一行（`*/5 * * * * <部署目錄>/state/cd/bin/cd.sh tick >/dev/null 2>&1`）。
+5. `scripts/cd.sh status` 與 `state/cd/cd.log` 看第一輪。
 
 cron 跑的是 `state/cd/bin/` 的複本，不是 checkout 裡的檔：回滾到還沒有 cd.sh 的版本，或 main 上的 cd.sh 有錯，CD 本身都不會跟著停。每次部署成功後，新版的三個檔通過 `bash -n` 才會換上。部署主機上沒有任何 GitHub 憑證：repo 是公開的，fetch 與 CI 狀態都不用登入。
 
@@ -271,6 +272,7 @@ scripts/cd.sh status            # 線上版本、暫停或停止的原因、跳�
 scripts/cd.sh pause "原因"      # 手動維護之前（切換、--takeover、改 .env、手動 update 或 rollback）
 scripts/cd.sh resume            # 解除暫停與停止，接受目前線上的版本
 scripts/cd.sh retry <commit>    # 失敗過的 commit 再試一次（原因在外面而且已排除時）
+scripts/cd.sh mail-test         # 寄一封測試信
 tail -f state/cd/cd.log
 ```
 

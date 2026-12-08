@@ -8,6 +8,7 @@
 #   scripts/cd.sh resume        clear pause and halt; accept what is live now
 #   scripts/cd.sh retry SHA     deploy SHA again although it failed before
 #   scripts/cd.sh install       copy cd.sh, notify.sh and lib.sh to state/cd/bin; print the cron line
+#   scripts/cd.sh mail-test     send one test mail now (checks the SMTP settings in .env)
 #
 # cron runs the copy in state/cd/bin, not the checkout's file: a rollback to a commit without
 # cd.sh, or a broken cd.sh on main, must not stop CD itself. A successful deploy refreshes the
@@ -451,7 +452,12 @@ main() {
       unlist skip "$sha"; unlist retry "$sha"; forget "ci:$sha"
       echo "$(short "$sha") will be tried on the next tick" ;;
     install) cmd_install ;;
-    *) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; [[ -z "$cmd" || "$cmd" == help || "$cmd" == -h ]] || exit 2 ;;
+    mail-test)
+      state_dirs
+      notify "[$(project_name) CD] 測試信" "scripts/cd.sh mail-test 寄出。收到這封，表示自動部署的通知寄得出去。"
+      if [[ "$(notify_mode)" == email && "$(outbox_count)" != 0 ]]; then die "not sent; see the warning above (the message waits in state/cd/outbox)"; fi
+      echo "sent" ;;
+    *) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; [[ -z "$cmd" || "$cmd" == help || "$cmd" == -h ]] || exit 2 ;;
   esac
 }
 

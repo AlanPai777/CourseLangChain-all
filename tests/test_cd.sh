@@ -271,5 +271,9 @@ eq "$(grep -c 'user = "me@example.com:s3cr\\"et"' "$CURL_LOG.cfg")" 1 "password 
 eq "$(grep -c '<deploy dir>/state' "$CDD/outbox/"*)" 1 "paths of the host are scrubbed"
 outbox_flush 2>/dev/null
 eq "$(outbox_count)|$(grep -c -- '--ssl-reqd' "$CURL_LOG")" "0|2" "sent on the next try, TLS required"
+r="$(FAKE_SMTP_FAIL=1 bash "$CD" mail-test 2>&1)"; rc=$?
+eq "$rc|$(grep -c 'ERROR: not sent' <<<"$r")" "1|1" "mail-test reports a failed send"
+rm -rf "$CDD/outbox"
+eq "$(bash "$CD" mail-test 2>/dev/null)" sent "mail-test: sent"
 
 finish

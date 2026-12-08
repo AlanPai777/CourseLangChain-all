@@ -7,8 +7,9 @@
 #   3. runs the new version's own steps in a new process (./deploy.sh _apply): init, build
 #      what is missing, models, data, compose up, smoke. The steps come from the new
 #      checkout, so a change to deploy.sh itself takes effect in the same update.
-#   4. on any failure goes back with the old code: the snapshot's .env and commit, the
-#      previous images (no rebuild), and the previous data release if one was switched in.
+#   4. on any failure goes back: first the previous data release if one was switched in
+#      (with the code and image that are current, see rollback_to), then the snapshot's .env
+#      and commit with the previous images (no rebuild).
 
 LAST_GOOD="$STATE_DIR/last_good"     # the deploy before the current one (for rollback)
 CURRENT="$STATE_DIR/current"         # the deploy that is live now
@@ -99,18 +100,56 @@ cmd_up() {
   log "up: done. $(web_url)"
 }
 
-rollback_to() {   # rollback_to SNAPSHOT_FILE DATA_IMPORTED
-  local snap="$1" data_imported="$2" commit env_copy want_rel tag
+# missing_submodules COMMIT -> "path@sha" for each submodule commit COMMIT needs that cannot be
+# had (one fetch is tried first). Prints nothing when checkout can get them all.
+missing_submodules() {
+  local _mode type sha path
+  git -C "$ROOT" ls-tree -r "$1" | while read -r _mode type sha path; do
+    [[ "$type" == commit ]] || continue
+    git -C "$ROOT/$path" cat-file -e "$sha^{commit}" 2>/dev/null && continue
+    git -C "$ROOT/$path" fetch -q origin 2>/dev/null || true
+    git -C "$ROOT/$path" cat-file -e "$sha^{commit}" 2>/dev/null || echo "$path@${sha:0:7}"
+  done
+}
+
+# state_before_rollback MODE DATA_IMPORTED: what is switched when a rollback stops at its checks.
+state_before_rollback() {
+  if [[ "$1" != auto ]]; then echo "nothing changed"; return; fi
+  local data=""
+  [[ "$2" == 1 ]] && data=" and the database to the new release"
+  echo "nothing is rolled back; the failed update already switched the checkout and .env$data"
+}
+
+# image_gone_help COMMIT ENV_COPY DATA_IMPORTED: how to get the old version back without its image.
+image_gone_help() {
+  local first=""
+  # an older image cannot read a newer release's contract.yaml, so the data goes back first
+  [[ "$3" == 1 ]] && first="First roll the data back with the current code: docker compose run --rm --no-deps nccu-ops rollback. Then "
+  echo "${first:-To bring it back: }git checkout --detach ${1:0:7} && git submodule update --init && cp $2 .env && ./deploy.sh up (builds the image)."
+}
+
+rollback_to() {   # rollback_to SNAPSHOT_FILE DATA_IMPORTED [auto|manual]
+  local snap="$1" data_imported="$2" mode="${3:-manual}" commit env_copy want_rel tag here missing stopped
   commit="$(lock_get "$snap" COMMIT)"; env_copy="$(lock_get "$snap" ENV_COPY)"
   want_rel="$(lock_get "$snap" RELEASE)"
+  here="$(git -C "$ROOT" rev-parse HEAD)" || die "git rev-parse failed"
+  stopped="$(state_before_rollback "$mode" "$data_imported")"
   warn "rolling back to ${commit:0:7}"
-  [[ -f "$env_copy" ]] || die "rollback: the snapshot's .env copy $env_copy is missing"
-  checkout "$commit" || die "rollback: cannot check out ${commit:0:7} with its submodules; needs a person"
-  (umask 077 && cp "$env_copy" "$ENV_FILE") || die "rollback: cannot restore .env"
-  for tag in "$(image_ref app "$(lock_get "$snap" APP_TAG)")" "$(image_ref web "$(lock_get "$snap" WEB_TAG)")"; do
-    image_exists "$tag" || die "rollback: image $tag is gone (pruned?); run ./deploy.sh build, then ./deploy.sh up"
+  # everything the code step needs, checked before the data is touched
+  [[ -f "$env_copy" ]] || die "rollback: the snapshot's .env copy $env_copy is missing; $stopped"
+  git -C "$ROOT" cat-file -e "$commit^{commit}" 2>/dev/null ||
+    die "rollback: commit ${commit:0:7} is not in this checkout; $stopped"
+  missing="$(missing_submodules "$commit")"
+  [[ -z "$missing" ]] || die "rollback: submodule commit not available: ${missing//$'\n'/ }; $stopped"
+  # image names under the snapshot's own project name, as that .env will be restored
+  for tag in "$(ENV_FILE="$env_copy" image_ref app "$(lock_get "$snap" APP_TAG)")" \
+             "$(ENV_FILE="$env_copy" image_ref web "$(lock_get "$snap" WEB_TAG)")"; do
+    image_exists "$tag" || die "rollback: image $tag is gone (pruned?); $stopped. $(image_gone_help "$commit" "$env_copy" "$data_imported")"
   done
   DATA_CHANGED=0
+  # The data goes back while the checkout, .env and so the nccu-ops image are still the current
+  # ones. ops.deploy runs with the live contract.yaml, and an older image stops at import when that
+  # file belongs to a newer data release; the current code can always read it.
   if [[ "$data_imported" == 1 ]]; then
     warn "rolling the database back to the previous release"
     run_ops "" rollback || die "rollback: ops.deploy rollback failed; check ./deploy.sh status"
@@ -121,6 +160,15 @@ rollback_to() {   # rollback_to SNAPSHOT_FILE DATA_IMPORTED
     fi
     DATA_CHANGED=1
   fi
+  if ! checkout "$commit"; then
+    checkout "$here" || warn "rollback: could not return to ${here:0:7} either"
+    local data="The data was not changed." retry="rollback"
+    [[ "$data_imported" == 1 ]] && data="The database is already back on ${want_rel:-(initdb)}."
+    # after a failed update, last_good is the deploy before the one wanted here
+    [[ "$mode" == auto ]] && retry="update ${commit:0:7}"
+    die "rollback: cannot check out ${commit:0:7} with its submodules. $data The checkout and .env are still the current ones. Needs a person: once the checkout works, run ./deploy.sh $retry"
+  fi
+  (umask 077 && cp "$env_copy" "$ENV_FILE") || die "rollback: cannot restore .env"
   bring_up || die "rollback: docker compose up failed"
   # The checked-out version's own smoke, in a new process: this process runs the scripts of the
   # version it started as, which for a manual rollback is the newer one, and its smoke may not
@@ -159,7 +207,7 @@ cmd_update() {
   fi
   if [[ -f "$APPLY_RESULT" ]]; then read -r _changed imported < "$APPLY_RESULT"; fi
   rm -f "$APPLY_RESULT"
-  rollback_to "$prev" "$imported"
+  rollback_to "$prev" "$imported" auto
   mv "$prev" "$STATE_DIR/failed_from"
   die "update to ${target:0:7} failed and was rolled back (see state/deploy.log)"
 }

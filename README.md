@@ -70,7 +70,7 @@ scp -r <部署主機>:<放成品的資料夾>/115-1_20261208-1050 /data/nccu-rel
 
 ## 更新
 
-前後端的 main 有新 commit 時，Dependabot 每個平日會開 PR 把 submodule 指標往前移，CI 跑過以下檢查：
+前後端的 main 有新 commit 時，`.github/workflows/bump.yml` 每 10 分鐘把 submodule 指標往前移、開一個 PR，CI 跑過以下檢查：
 
 - compose 設定在各種組合下都合法
 - 不能公開的內容掃描
@@ -80,7 +80,9 @@ scp -r <部署主機>:<放成品的資料夾>/115-1_20261208-1050 /data/nccu-rel
 - 映像建置
 - `data.lock` 與後端 contract 一致
 
-review 後合併，再到部署主機上：
+全部通過就自動合併。部署主機上的 `scripts/cd.sh` 每 5 分鐘看一次 main，CI 全綠就執行 `./deploy.sh update`，成功、失敗、回滾都寄信。啟用步驟、暫停與重試見 [OPERATIONS.md](OPERATIONS.md) 的「自動部署」。
+
+CD 沒有啟用或暫停時（`scripts/cd.sh pause`），在部署主機上手動：
 
 ```bash
 ./deploy.sh update            # 換到 origin/main；也可以指定 commit
@@ -101,11 +103,11 @@ deploy.sh 每次啟動容器前會檢查兩件事，詳見 [OPERATIONS.md](OPERA
 - 同名的 compose 專案是不是別的目錄在跑。
 - 資料庫容器會不會被重建。
 
-換資料成品或模型版本也是改檔案、開 PR：成品改 `data.lock`，模型改 `models.lock`，合併後一樣 `./deploy.sh update`。
+換資料成品或模型版本也是改檔案、開 PR：成品改 `data.lock`，模型改 `models.lock`。合併後由 CD 部署；`data.lock` 換了版時，CD 會等成品放進 `DATA_SOURCE` 才部署。
 
 ## 錯誤通知信（Gmail）
 
-`MONITORING=on` 時，GlitchTip 用 Gmail 寄錯誤通知。應用程式密碼由使用者自己產生、自己填：
+GlitchTip 的錯誤通知（`MONITORING=on` 時）與自動部署的通知都用這組 Gmail 寄出。應用程式密碼由使用者自己產生、自己填：
 
 1. Google 帳戶開啟兩步驟驗證。
 2. 在 Google 帳戶的安全性頁面新增一組應用程式密碼，名稱填 nccu-glitchtip，複製 16 碼。
@@ -114,14 +116,17 @@ deploy.sh 每次啟動容器前會檢查兩件事，詳見 [OPERATIONS.md](OPERA
    - `GLITCHTIP_FROM_EMAIL=<Gmail 帳號>`
    - `ALERT_EMAIL_TO=<收件地址>`
 4. 確認 `.env` 權限是 600。
-5. `./deploy.sh init && ./deploy.sh up`（只會重建 nccu-glitchtip），再照 OPERATIONS.md 寄一封測試信。
+5. `MONITORING=on` 時：`./deploy.sh init && ./deploy.sh up`（只會重建 nccu-glitchtip），再照 OPERATIONS.md 寄一封測試信。自動部署的通知不需要重啟任何東西，下一輪就會用這組設定。
 
-沒填 `GLITCHTIP_EMAIL_URL` 時，通知信只印在 nccu-glitchtip 的 log，不會寄出。收件地址與帳號只放在部署主機的 `.env`，不要寫進這個 repo、文件、issue 或 log。
+沒填 `GLITCHTIP_EMAIL_URL` 時，GlitchTip 的通知信只印在 nccu-glitchtip 的 log，自動部署的通知留在 `state/cd/outbox/`，都不會寄出。收件地址與帳號只放在部署主機的 `.env`，不要寫進這個 repo、文件、issue 或 log。
 
 ## 開發這個 repo
 
 ```bash
 bash tests/test_lib.sh                      # deploy.sh 共用函式的單元測試
+bash tests/test_guards.sh                   # 安全檢查、update 的結果碼、回滾
+bash tests/test_cd.sh                       # 自動部署（scripts/cd.sh、notify.sh）
+bash tests/test_bump.sh                     # submodule 指標更新（scripts/bump.sh）
 HOST_DENYLIST="..." bash scripts/check-public.sh             # push 前必跑
 HOST_DENYLIST="..." bash scripts/check-public.sh --history
 ```

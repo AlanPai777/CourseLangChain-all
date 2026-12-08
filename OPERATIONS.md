@@ -234,6 +234,123 @@ smoke 對 GlitchTip 的兩項（GlitchTip 有回應、app 連得到 SENTRY_DSN �
 
 `.env` 裡和 nccu-app 有關的設定一改，`up` 就會重建它。新容器要等 lifespan 載入完才開始服務：先驗 contract，再載入 e5，GPU 版還要載入重排與 CPU 備援。模型都從本機快取離線載入，所以中斷只有十幾秒：正式組（GPU）上次重建後 10.7 秒啟動完成，nginx 在前 10 秒回 502；CPU 測試組量到最長 10.5 秒沒有回應。compose 的 `start_period`（300 秒）與 `SMOKE_HEALTH_TIMEOUT` 是冷啟動時的上限，不是平常要等的時間。
 
+## 自動部署（CD）
+
+前後端或這個 repo 的 main 有更新，就自動走到正式站：
+
+1. `.github/workflows/bump.yml` 每 10 分鐘看 CourseLangChain、CourseLangChain-frontend 的 main。有新 commit 就把 `auto/bump` 分支重建在 main 上、只改 submodule 指標，開（或更新）一個 PR，打開 auto-merge。指標只往前移：新的 head 不是目前指標的後代時不動。
+2. CI 的 7 個檢查（main 的 ruleset 要求）全綠，GitHub 自動合併。
+3. 部署主機的 cron 每 5 分鐘跑一次 `state/cd/bin/cd.sh tick`。main 有新 commit、CI 全綠、前置檢查都過，就執行 `./deploy.sh update <commit>`，依結果寄信。
+
+這個 repo 的 PR（改 deploy.sh、compose、`data.lock`）合併後一樣由 CD 部署。
+
+### 啟用
+
+GitHub（repo 管理者）：
+
+1. 建一個 org 擁有的 GitHub App，只裝在這個 repo。權限只要 Contents、Pull requests 的 Read and write，不要 webhook。
+2. 這個 repo 的 Actions 變數 `BUMP_APP_CLIENT_ID`（App 的 Client ID）、`BUMP_ASSIGNEE`（bump PR 的 CI 失敗時要提醒的帳號，可留空），secret `BUMP_APP_PRIVATE_KEY`（App 的 private key）。
+3. Settings 打開 Allow auto-merge；main 加 ruleset：只能經 PR 合併、7 個 CI 檢查必須通過、禁止 force push 與刪除。
+4. Actions 頁面手動跑 bump（`dry_run` 預設勾選），看它會怎麼移指標；再跑一次不勾 `dry_run`、不勾 `auto_merge`，看第一個 PR。
+5. 變數 `CD_BUMP` 設成 `on`，排程開始動作。
+
+部署主機（部署帳號）：
+
+0. 先手動把含 `scripts/cd.sh` 的版本部署上線（`./deploy.sh update`）。CD 讀的是 `./deploy.sh update` 的結果碼，而 update 執行的是線上那一版的 `scripts/update.sh`；更早的版本任何失敗都是 exit 1，CD 會當成需要人處理而停下。
+1. `.env` 填好寄信設定（README 的「錯誤通知信」）：`GLITCHTIP_EMAIL_URL`、`GLITCHTIP_FROM_EMAIL`、`ALERT_EMAIL_TO`。
+2. `scripts/cd.sh install`：把 cd.sh、notify.sh、lib.sh 複製到 `state/cd/bin/`，印出 crontab 那一行。
+3. `crontab -e` 加上那一行（`*/5 * * * * <部署目錄>/state/cd/bin/cd.sh tick >/dev/null 2>&1`）。
+4. `scripts/cd.sh status` 與 `state/cd/cd.log` 看第一輪。
+
+cron 跑的是 `state/cd/bin/` 的複本，不是 checkout 裡的檔：回滾到還沒有 cd.sh 的版本，或 main 上的 cd.sh 有錯，CD 本身都不會跟著停。每次部署成功後，新版的三個檔通過 `bash -n` 才會換上。部署主機上沒有任何 GitHub 憑證：repo 是公開的，fetch 與 CI 狀態都不用登入。
+
+### 指令
+
+```bash
+scripts/cd.sh status            # 線上版本、暫停或停止的原因、跳過與等待重試的 commit、未寄出的信、最近的 log
+scripts/cd.sh pause "原因"      # 手動維護之前（切換、--takeover、改 .env、手動 update 或 rollback）
+scripts/cd.sh resume            # 解除暫停與停止，接受目前線上的版本
+scripts/cd.sh retry <commit>    # 失敗過的 commit 再試一次（原因在外面而且已排除時）
+tail -f state/cd/cd.log
+```
+
+### 每一輪做什麼
+
+依序檢查，任何一項不過就結束這一輪：
+
+| 檢查 | 不過時 |
+|---|---|
+| `state/cd/halt` 存在 | 每 6 小時寄一次提醒 |
+| `state/cd/pause` 存在 | 什麼都不做 |
+| deploy.sh 的鎖（`state/.lock`） | 持有者還活著：等下一輪。持有者在主機重開之前拿的，或行程已經不在：停止 CD 並寄信，不自動刪鎖（中斷的部署狀態不明） |
+| `git fetch` | 連續 30 分鐘失敗寄一封 |
+| 線上版本（`state/current`）被手動換過 | 換成 origin/main：接受。換成別的（rollback、update 到舊版）：暫停並寄信，免得下一輪又換回去 |
+| checkout 與 `state/current` 一致 | 停止並寄信 |
+| commit 不在跳過清單、不在等待重試 | 等 |
+| main 這個 commit 的 7 個檢查都是 success | 還在跑或還沒出現：等，超過 2 小時寄一封。有失敗：跳過這個 commit 並寄信 |
+| `/` 與 docker 目錄各剩至少 `CD_MIN_FREE_GB` | 寄一封，空間清出來後自動繼續 |
+| `data.lock` 換了版時，成品在 `DATA_SOURCE` | 寄一封，成品放好後自動繼續 |
+| 最近 `CD_IDLE_MINUTES` 分鐘沒有 `/api/ask` 請求 | 延後，最多 `CD_MAX_DEFER_MINUTES` 分鐘，之後照常部署並在信裡註明 |
+
+最後一項的理由：app 重建會清掉記憶體裡的對話。判斷只數 nccu-web 存取紀錄裡路徑是 `/api/ask` 的行數（`docker logs --since`），存取紀錄本來就只記路徑，不記提問。nginx 在請求結束時才寫紀錄，所以一個還在串流中的回答看不到；在用的人通常幾分鐘內會再問，窗口設 5 分鐘。
+
+連續推送時不會每個都部署：每一輪拿 origin/main 最新的那個。
+
+### 結果與通知
+
+`./deploy.sh update` 的結果碼：
+
+| 碼 | 意思 | CD 怎麼做 |
+|---|---|---|
+| 0 | 部署成功 | 寄成功信（含換了哪些 commit），`./deploy.sh prune`，更新 `state/cd/bin/` |
+| 10 | 失敗，線上沒變（ref 不存在、checkout 有改動、checkout 失敗已回原位） | 跳過這個 commit，寄信 |
+| 11 | 失敗，已自動回滾，回滾後 smoke 通過 | 失敗在外部端點（Brain Agent 或規劃器的 `/models`）：`CD_EXTERNAL_RETRY` 的間隔（1h、4h、12h）各重試一次，之後跳過。其他原因：跳過。都寄信 |
+| 12 | 回滾停下，或回滾後 smoke 不過 | 停止 CD，寄需要人處理 |
+| 75 | 另一個 deploy.sh 在跑 | 下一輪再試 |
+| 其他 | 沒預期的失敗 | 停止 CD |
+
+跳過的 commit 不會再試；修好後合併新的 commit，或 `scripts/cd.sh retry <commit>`。
+
+信由主機直接用 curl 寄 SMTP，帳號與 GlitchTip 共用（`GLITCHTIP_EMAIL_URL`、`GLITCHTIP_FROM_EMAIL`，收件 `ALERT_EMAIL_TO`），不經 GlitchTip：GlitchTip 在被部署的這一組裡，部署或回滾失敗時它可能也起不來。密碼經 curl 的 `-K` 從管線讀入，不出現在行程的命令列。信裡的主機路徑會換成 `<deploy dir>` 與 `~`。寄不出去的信留在 `state/cd/outbox/`（最多 50 封），下一輪重寄。
+
+| 信的主旨 | 要做什麼 |
+|---|---|
+| 部署成功 | 無 |
+| 部署失敗，線上沒有變動 | 看信裡的錯誤行，修好後合併新的 commit |
+| 部署失敗，已回滾 | 同上 |
+| 部署失敗，已回滾；外部端點沒回應，N 後重試 | 確認 Brain Agent 與規劃器的端點（`OPENAI_BASE_URL`、`PLANNER_BASE_URL`），恢復後會自動重試 |
+| 需要人處理 | `./deploy.sh status`、`tail -n 100 state/deploy.log`，處理完 `scripts/cd.sh resume` |
+| 偵測到手動部署，CD 已暫停 | 確定要讓 CD 繼續部署 origin/main 時 `scripts/cd.sh resume` |
+| main 的 CI 沒過，不部署 | 修好後合併新的 commit |
+| 資料成品還沒放好，等待中 | 把成品放進 `DATA_SOURCE` |
+| 磁碟空間不足，暫停部署 | 清出空間（`./deploy.sh prune`；build cache 只清自己的） |
+| 連續 30 分鐘抓不到 GitHub | 通常不用處理 |
+
+### 設定（`.env`，都可省略）
+
+| 鍵 | 預設 | 說明 |
+|---|---|---|
+| `CD_BRANCH` | main | 部署哪個分支 |
+| `CD_MIN_FREE_GB` | 40 | `/` 與 docker 目錄各至少要剩多少 GB |
+| `CD_DISK_PATHS` | `/` 與 docker 的 DockerRootDir | 檢查空間的路徑 |
+| `CD_IDLE_MINUTES` | 5 | 看多久之內有沒有 `/api/ask` |
+| `CD_MAX_DEFER_MINUTES` | 30 | 最多延後多久；0 表示不延後 |
+| `CD_EXTERNAL_RETRY` | `1h 4h 12h` | 外部端點失敗時的重試間隔 |
+| `CD_HALT_REMIND_HOURS` | 6 | 停止期間多久提醒一次 |
+| `CD_NOTIFY` | email | email、file（寫到 `state/cd/notify.out`，演練用）、off |
+| `CD_CI_GATE` | on | off 只給 origin 不在 GitHub 的演練用 |
+| `CD_REQUIRED_CHECKS` | 7 個 CI job 的名稱 | ci.yml 的 job 改名時要一起改 |
+| `CD_CI_REPO` | 從 origin 推算 | `OWNER/REPO` |
+
+### 限制
+
+- 延遲：GitHub 的排程常會晚幾分鐘，加上 CI（映像建置最久）與主機每 5 分鐘一輪，後端合併到上線通常要半小時以上。
+- 主機查 CI 用未登入的 GitHub API，每個 IP 每小時 60 次；只有 main 有新 commit 時才查，平常不會用到。查不到時當成還在跑，2 小時後寄信。
+- 公開 repo 60 天沒有活動，GitHub 會停掉排程的 workflow；bump 的合併本身就算活動。
+- 要把某個 submodule 刻意留在舊 commit 時，先把 repo 變數 `CD_BUMP` 關掉，否則 10 分鐘內會被 bump 移回最新。
+- 需要 `--recreate-db`、`--takeover` 或 `.env` 新必填鍵的變更，CD 只會失敗（安全檢查擋下）並寄信，不會自己處理：`scripts/cd.sh pause`，手動做完再 `resume`。
+- smoke 是快速版，不實際問一題，回答品質的退步擋不住。
+
 ## 出問題時
 
 | 現象 | 先看 |
@@ -242,6 +359,7 @@ smoke 對 GlitchTip 的兩項（GlitchTip 有回應、app 連得到 SENTRY_DSN �
 | 聊天回系統錯誤 | `docker compose logs --tail 200 nccu-app`；`./deploy.sh smoke` 看是哪一項 |
 | app 起不來 | contract 與資料庫不符會拒絕啟動：`docker compose run --rm nccu-ops status`，必要時 `./deploy.sh data` |
 | 查課回忙碌錯誤 | 規劃器端點（`PLANNER_BASE_URL`）：`./deploy.sh smoke` 的「planner endpoint /models」；app log 裡 planner 的錯誤 |
-| `deploy.sh` 說另一個在跑 | 確認沒有在跑之後刪掉 `state/.lock` |
+| `deploy.sh` 說另一個在跑 | 訊息裡有 pid 與指令；確認那個行程不在了之後 `rm -rf state/.lock`（CD 啟用時也要 `scripts/cd.sh resume`） |
+| 收到 CD 的需要人處理 | 見「自動部署」的通知表 |
 | smoke 說 app 的 log 檔不能寫 | `docker compose exec nccu-app id` 要是部署帳號的 uid；`ls -ld state/logs/app` 要是部署帳號、700；重跑 `./deploy.sh init` |
 | 收不到通知信 | `docker compose logs --tail 100 nccu-glitchtip`；`GLITCHTIP_EMAIL_URL` 空白時信只印在這裡 |

@@ -139,7 +139,7 @@ HOST_DENYLIST="..." bash scripts/check-public.sh --history
 | `compose.yml`、`compose.gpu.yml` | 服務定義；GPU override |
 | `.env.example` | 所有設定與說明 |
 | `models.lock`、`data.lock` | 模型版本、資料成品版本 |
-| `gateway/nginx.conf` | 掛進 nccu-web：`/api/` 轉 nccu-app，SSE 不緩衝；`/assistant-api/` 在 AI 助手部署前固定回 503 的 JSON；`/assets/` 長期快取、找不到回 404；其他路徑回前端的 index.html（no-cache） |
+| `gateway/nginx.conf` | 掛進 nccu-web：`/api/` 轉 nccu-app，SSE 不緩衝；`/assistant-api/config` 與 `/assistant-api/ask` 去掉前綴轉給 AI 助手（`nccu-assistant:8001`，另一個 compose 專案，見 OPERATIONS.md「處室文件系統」），其餘 `/assistant-api/` 回 404，助手沒起來時這兩個回 502、gateway 照常啟動；`/assets/` 長期快取、找不到回 404；其他路徑回前端的 index.html（no-cache） |
 | `llm-tunnel/` | ssh 轉送的映像與說明 |
 | `compose.mini-tunnel.yml`、`mini-tunnel/` | 選用的對外入口：反向 ssh tunnel 的服務定義、映像與說明 |
 | `state/` | 不進 git：線上 contract、資料暫存、部署紀錄、app 的 log 檔、預設的模型目錄 |

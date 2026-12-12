@@ -183,139 +183,24 @@ error log 只留 `crit` 以上。nginx 在 `error` 等級記上游錯誤（連�
 
 ## 處室文件系統（AI 助手）
 
-政大 AI 助手（`nccu-agentic-rag`，對方的 repo，我們沒有寫入權）是另一個 compose 專案 `docs`，**不在 `deploy.sh` 與 CD 的管轄裡**：`./deploy.sh update`、`rollback` 與 `scripts/cd.sh` 都不會碰它，反過來它的更新也不會觸發 CD。
+政大 AI 助手（`nccu-agentic-rag`）由合作者自行部署與維護，是部署帳號底下另一個 compose 專案 `nccu-rag`（目錄在合作者的 repo 資料夾），**不在 `deploy.sh` 與 CD 的管轄裡**。它的更新、回滾、索引重建與模型金鑰都由合作者處理，照他 repo 的 `docs/docker-operations.md`。
 
 ```
-~/workspace/docs-assistant/        部署帳號底下一個獨立目錄
-  src/                             對方 repo 的某個 commit（不含 .git），src/COMMIT 記 SHA
-  src/output/                      語料（約 900 MB）
-  data/index/                      FTS5 索引（約 3.5 GB），唯讀掛進容器
-  data/cache/                      答案快取、查現場快取（可寫）
-  .env                             設定與金鑰，權限 600，不進 git
-  compose.docs.yaml                疊在 src/compose.yaml 與 src/compose.cloud.yaml 上
+nccu-web（gateway）--/assistant-api/config、/ask--> nccu-assistant:8001（nccu-rag 專案的 assistant 容器）
 ```
 
-### 結構
-
-```
-nccu-web（gateway）--/assistant-api/config、/ask--> nccu-assistant:8001（docs 專案的 assistant 容器）
-```
-
-- assistant 加入 nccu 專案的網路（`nccu_default`，external），別名 `nccu-assistant`；不對外開埠。
-- 保護在 gateway（`gateway/nginx.conf`），因為這個版本的助手本身沒有逾時、同時處理上限與請求大小上限：只轉 `/config` 與 `/ask`（GET），其餘 `/assistant-api/` 回 404；請求內容最多 16k；同時 3 個連線，第 4 個起回 503 的 JSON（`{"detail":"assistant busy"}`，帶 `Retry-After`）；讀取逾時 300 秒（靜默逾時，不是整題上限，見 nginx.conf 的註解）。
+- assistant 加入 `nccu_default` 網路，別名 `nccu-assistant`。**這個別名只能有一個容器**：兩個容器同時掛同一個別名，gateway 會輪流打到兩邊。
+- 保護放在 gateway（`gateway/nginx.conf`）：只轉 `/config` 與 `/ask`（GET），其餘 `/assistant-api/` 回 404；請求內容最多 16k；同時 3 個連線，第 4 個起回 503 的 JSON 與 `Retry-After`；讀取逾時 300 秒（靜默逾時，不是整題上限）。
 - 助手沒起來時 gateway 照常啟動，這兩個路徑回 502，前端顯示「即將推出」。
-- 模型：目前用 ollama cloud（`gemma4:31b-cloud`）。金鑰在 `.env` 的 `OLLAMA_API_KEY`，用 `src/compose.cloud.yaml` 以 secret 檔交給容器，不會出現在 `docker inspect` 或 `docker compose config`。要改用校內 Ollama 時，拿掉 `OLLAMA_API_KEY` 與 `src/compose.cloud.yaml`，設 `OLLAMA_HOST` 與 `OLLAMA_MODEL`（模型端點見對方 `docs/docker-operations.md`）。
-- 查現場關閉（`LIVE_FETCH=off`）：答案來自 2026/08 的語料快照，前端的「查現場」開關會灰掉。
 
-### `.env`（只列名稱，值不寫在這裡）
-
-| 變數 | 說明 |
-|---|---|
-| `DOCS_IMAGE_TAG` | 映像 tag，用 src 的 commit SHA；回滾就是改回上一個 |
-| `APP_UID`、`APP_GID` | 部署帳號的 uid、gid，快取目錄才寫得進去 |
-| `OLLAMA_API_KEY` | 雲端金鑰 |
-| `LIVE_FETCH` | `off` |
-| `LIVE_BROWSER` | `off`：不啟動 Chromium |
-| `LLM_LOG` | `info`：每次模型呼叫印一行 token 數與秒數，不含提問與答案 |
-
-### `compose.docs.yaml`
-
-```yaml
-name: docs
-services:
-  assistant:
-    image: docs-assistant:${DOCS_IMAGE_TAG:-local}
-    build: ./src
-    restart: unless-stopped
-    networks: !override
-      nccu:
-        aliases: [nccu-assistant]
-    volumes: !override
-      - ./data/index:/data/index:ro
-      - ./data/cache:/data/cache
-      - ./src/output:/app/output:ro
-    logging:
-      driver: json-file
-      options: {max-size: "50m", max-file: "3"}
-  indexer:                       # 只在建索引時用（--profile build-index），不連網
-    image: docs-assistant:${DOCS_IMAGE_TAG:-local}
-    build: ./src
-    networks: !override {}
-    network_mode: none
-    volumes: !override
-      - ./data/index:/data/index
-      - ./src/output:/app/output:ro
-networks:
-  nccu:
-    name: nccu_default
-    external: true
-```
-
-### 指令
-
-以下在 `~/workspace/docs-assistant` 執行：
+檢查：
 
 ```bash
-C="docker compose -f src/compose.yaml -f src/compose.cloud.yaml -f compose.docs.yaml --project-directory . -p docs"
-
-$C ps                                   # 狀態與 healthcheck
-$C up -d assistant                      # 啟動（改了 .env 或 compose.docs.yaml 之後也是這個，會重建容器）
-$C stop assistant                       # 停（gateway 的兩個路徑改回 502）
-$C logs --tail 100 assistant            # log
-$C down                                 # 移除容器；索引、快取、映像都留著
+docker exec nccu-web curl -s http://nccu-assistant:8001/config      # {"live_available":…,"snapshot_date":"…"}
+curl -s http://127.0.0.1:18090/assistant-api/config                  # 經 gateway；助手停了是 502
 ```
 
-不要加 `-v`，也不要用 `docker system prune -a` 或 `docker builder prune --all`：同一台主機上有別的專案的映像與建置快取。
-
-log 只有 stdout（json-file，50m×3，容器重建時清空）。`LLM_LOG=info` 的行長這樣：`[llm] <模型> prompt_tokens=… completion_tokens=… seconds=… source=<節點>`。助手本身不記提問；uvicorn 的存取紀錄已經關掉（提問在查詢字串裡）。
-
-### 檢查
-
-```bash
-docker exec nccu-web curl -s http://nccu-assistant:8001/config      # {"live_available":false,"snapshot_date":"…"}
-docker exec nccu-web curl -s http://nccu-assistant:8001/ready       # ready: true 與各項檢查
-curl -s http://127.0.0.1:18090/assistant-api/config                  # 經 gateway：同一個 JSON；助手停了是 502
-```
-
-問一題（SSE，最後一行是 `SPECIAL_END_TOKEN`）：
-
-```bash
-docker exec nccu-web curl -sN -m 280 -G --data-urlencode "question=出納組電話幾號" --data-urlencode "live=off" http://nccu-assistant:8001/ask
-```
-
-### 更新（換 commit 重建）
-
-1. 把新的 commit 的檔案放到 `src/`（保留 `src/output`；程式部分用 `git archive <SHA>` 匯出再 rsync，加 `--exclude output`），寫 `src/COMMIT`。
-2. `.env` 的 `DOCS_IMAGE_TAG` 改成新的 SHA。**舊的映像不要刪**，那是回滾用的。
-3. `$C build assistant`，再 `$C up -d assistant`。
-4. 做上面的檢查。
-5. 對方的 `server.py` 或 `compose.yaml` 加了新的環境變數時，要在 `compose.docs.yaml` 或 `.env` 補上；compose 只把 `compose.yaml` 列出的變數交給容器。
-
-只有語料或索引邏輯（`rag/keyword_store.py`、`rag/index_tools.py`、`rag/preprocess.py`）變了才要重建索引，見下面。
-
-### 回滾
-
-1. `.env` 的 `DOCS_IMAGE_TAG` 改回上一個 SHA。
-2. `$C up -d --no-build assistant`。
-3. 做檢查。
-
-索引檔不會因為回滾而變；映像只存程式，索引與語料在 `data/`、`src/output`。同一個 `DOCS_IMAGE_TAG` 的映像在 `$C build` 時會被覆蓋，所以更新前先確認新的 SHA 與舊的不同。保留最近 3 個映像，更舊的用 `docker rmi docs-assistant:<SHA>` 逐個刪。
-
-### 索引重建
-
-索引建好後不會被覆蓋（`build_index.py` 看到檔案已存在就拒絕）。換新語料或切詞邏輯時：
-
-1. 新語料放到 `src/output/`。
-2. `.env` 加 `INDEX_FILE=nccu-pages-<日期>.fts5.sqlite`（compose 用這個名稱找索引）。
-3. `$C --profile build-index run --rm indexer`，約 10 分鐘，需要約 3.5 GB 空間；它不連網。
-4. `$C up -d assistant`，做檢查。
-5. 確認新的索引正常後，再刪舊檔。舊檔在，改回 `INDEX_FILE` 就是索引的回滾。
-
-### 已知限制
-
-- 助手本身沒有整題逾時，也沒有同時處理上限：一題卡住會一直占著連線（gateway 的靜默逾時不會切它）。同時 3 題由 gateway 擋；要真的限制單題時間，需要助手端的改動。
-- 答案快取預設開，相似題比對會把提問原文存進 `data/cache/answers.sqlite`；不要把這個檔案複製出去。
-- 語料（`src/output`）是對方 repo 的公開爬取結果，含部分學生名單頁，沒有過濾。
+已知限制：助手沒有整題逾時與同時處理上限（gateway 只擋同時 3 個連線）；答案快取會存提問原文；查現場開著時會連到學校網站。
 
 ## Log
 

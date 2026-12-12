@@ -190,7 +190,8 @@ nccu-web（gateway）--/assistant-api/config、/ask--> nccu-assistant:8001（ncc
 ```
 
 - assistant 加入 `nccu_default` 網路，別名 `nccu-assistant`。**這個別名只能有一個容器**：兩個容器同時掛同一個別名，gateway 會輪流打到兩邊。
-- 保護放在 gateway（`gateway/nginx.conf`）：只轉 `/config` 與 `/ask`（GET），其餘 `/assistant-api/` 回 404；請求內容最多 16k；同時 3 個連線，第 4 個起回 503 的 JSON 與 `Retry-After`；讀取逾時 300 秒（靜默逾時，不是整題上限）。
+- gateway（`gateway/nginx.conf`）只做轉發與路徑把關：只轉 `/config` 與 `/ask`（GET），其餘 `/assistant-api/` 回 404；請求內容與讀取逾時和 `/api/` 一致（2m、900 秒；是靜默逾時，不是整題上限）；**不限制同時連線數**。
+- 同時能處理幾題、單題最久多久、排隊最多幾人與等多久，由助手自己限制（數字放在助手的 `data/cache/limits.json`，用助手 repo 的 `make limits` 不用重啟就能改，說明在該 repo 的 `docs/docker-operations.md`「限制單題的時間與同時處理的題數」；部署時設成同時 200 題、單題 600 秒）。限制放在助手而不是 gateway，是因為助手分得出「真的在跑模型」與「從快取重播（十秒內結束）」，nginx 分不出來：同時連線數會把很快結束的重播一起擋掉。
 - 助手沒起來時 gateway 照常啟動，這兩個路徑回 502，前端顯示「即將推出」。
 
 檢查：
@@ -200,7 +201,7 @@ docker exec nccu-web curl -s http://nccu-assistant:8001/config      # {"live_ava
 curl -s http://127.0.0.1:18090/assistant-api/config                  # 經 gateway；助手停了是 502
 ```
 
-已知限制：助手沒有整題逾時與同時處理上限（gateway 只擋同時 3 個連線）；答案快取會存提問原文；查現場開著時會連到學校網站。
+已知限制：同時處理幾題與單題時間由助手限制（見上），不在 gateway；答案快取會存提問原文；查現場開著時會連到學校網站。
 
 ## Log
 
